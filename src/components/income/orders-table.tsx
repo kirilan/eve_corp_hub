@@ -2,7 +2,7 @@
 
 import Image from "next/image";
 import Link from "next/link";
-import { useCallback, useMemo, useState, useSyncExternalStore, useTransition } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore, useTransition } from "react";
 import { syncOpenOrders } from "@/app/income/actions";
 import { type DataColumn, DataTable, type DataRow } from "@/components/data-table/data-table";
 import { formatIsk, formatIskExact, formatPlain } from "@/lib/income/format";
@@ -157,9 +157,14 @@ function Toggle({ active, onClick, children }: { active: boolean; onClick: () =>
   );
 }
 
+// Past EVE's next update before Sync now comes back: its cache expiry is to the second, and the clocks are not quite one.
+const SYNC_GRACE_MS = 5_000;
+
 /**
  * Open orders with a Sync now button: the server renders the first report, and syncing swaps in a new
  * one (orders read from EVE again, books re-read when over a minute old) without rendering the page.
+ * The button waits for EVE's next update of the order lists: syncing before it only reads the same
+ * snapshot again.
  */
 export function OrdersPanel({
   initial,
@@ -202,6 +207,17 @@ export function OrdersPanel({
     .map((c) => c.ordersNextRefresh)
     .filter((d): d is string => d !== null)
     .sort()[0];
+  // How long after the report Sync now stays off, measured on the server's clock (checkedAt and
+  // EVE's expiry both come from it) so a browser clock that is off does not matter.
+  const waitMs = nextRefresh ? new Date(nextRefresh).getTime() - report.checkedAt + SYNC_GRACE_MS : 0;
+  // The report whose wait has run out; a new report starts a new wait.
+  const [waitedFor, setWaitedFor] = useState<number | null>(null);
+  useEffect(() => {
+    if (waitMs <= 0) return;
+    const timer = setTimeout(() => setWaitedFor(report.checkedAt), waitMs);
+    return () => clearTimeout(timer);
+  }, [report.checkedAt, waitMs]);
+  const waiting = waitMs > 0 && waitedFor !== report.checkedAt;
   const characters = withOrders.map((c) => ({
     id: c.id,
     name: c.name,
@@ -215,9 +231,13 @@ export function OrdersPanel({
         <button
           type="button"
           onClick={sync}
-          disabled={pending}
-          className="rounded border border-accent px-3 py-1.5 font-medium text-accent hover:bg-accent/10 disabled:cursor-wait disabled:opacity-60"
-          title="Read your orders from EVE again, and the order books they sit in"
+          disabled={pending || waiting}
+          className={`rounded border border-accent px-3 py-1.5 font-medium text-accent hover:bg-accent/10 disabled:opacity-60 ${pending ? "disabled:cursor-wait" : "disabled:cursor-not-allowed"}`}
+          title={
+            waiting && nextRefresh
+              ? `EVE serves the same order list until its next update at ${eveTime(new Date(nextRefresh))}; Sync now comes back then`
+              : "Read your orders from EVE again, and the order books they sit in"
+          }
         >
           {pending ? "Syncing…" : "Sync now"}
         </button>
@@ -257,7 +277,7 @@ export function OrdersPanel({
       <p className="max-w-5xl text-xs text-muted">
         Each order is compared with the other orders on its side of its station&apos;s book; your own orders never count
         as competition. Buy orders are compared at their station only, whatever their range. Books are at most 5 minutes
-        old at stations and 15 minutes in player structures; <em>Sync now</em> re-reads those over a minute old (5 for
+        old at stations and 15 minutes in player structures; <em>Sync now</em>, available again once EVE&apos;s next update is out, re-reads those over a minute old (5 for
         structures, as often as EVE updates them)
         {oldestBook ? ` (oldest used: ${eveTime(new Date(oldestBook))})` : ""}; a structure&apos;s market needs a character of
         yours that can dock there to allow market reading. EVE refreshes a character&apos;s order list every 20 minutes,
