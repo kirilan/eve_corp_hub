@@ -10,10 +10,10 @@ import { characterRates } from "@/lib/industry/character";
 import { regionPace } from "@/lib/industry/history";
 import { HUBS } from "@/lib/industry/hubs";
 import { type HubPrices, locationPrices, type MarketLocation } from "@/lib/industry/market";
-import { type Reprocessing, reprocessing } from "@/lib/industry/materials";
+import { aboveMeta0, type Reprocessing, reprocessing } from "@/lib/industry/materials";
 import { type CharacterData, effectiveStanding, npcReprocessingTax, SKILL, salesTax } from "@/lib/industry/rates";
 import type { Book } from "@/lib/industry/reprocess";
-import { facilityYields, type Floor, NO_SKILLS, type ReprocessSkills, reprocessFloor } from "./floor";
+import { facilityYields, type Floor, NO_SKILLS, orderFloor, type ReprocessSkills } from "./floor";
 import { corpOrders, saveSharedOrders, toShared } from "./shared";
 import { type CorpAhead, corpAhead, competitors, type OwnAhead, ownAhead, type Standing, standing, type Status } from "./standing";
 
@@ -71,14 +71,14 @@ export type OrderRow = Omit<Standing, "status"> & {
   corp: CorpAhead | null;
   // The profile's other orders (any of its characters) priced ahead of this one; null when none are.
   own: OwnAhead | null;
-  // Reprocess floor (sell) or ceiling (buy) at the order's station; null when the item does not
-  // reprocess or its materials have no buyers there.
-  reprocess: OrderFloor | null;
+  // Floor (sell) or ceiling (buy): the higher of Jita buy and, for meta 0 items, reprocessing at the
+  // order's station (`floor.ts`); null when neither has buyers.
+  floor: OrderFloor | null;
 };
 
 export type OrderFloor = Floor & {
-  // The rates it was worked out with, as fractions.
-  reprocessingTax: number;
+  // The rates it was worked out with, as fractions; no reprocessing tax when reprocessing was not considered.
+  reprocessingTax: number | null;
   salesTax: number;
   // What had to be assumed for want of data, in words.
   assumed: string[];
@@ -138,14 +138,14 @@ function reprocessSkills(character: CharacterData): ReprocessSkills {
   return { scrapmetal: level(SKILL.scrapmetal), reprocessing: level(SKILL.reprocessing), efficiency: level(SKILL.efficiency), ore: character.skills };
 }
 
-/** Sales tax and the facility's reprocessing tax for one character, as the calculator estimates them. */
-function characterTaxes(facility: Facility, character: CharacterData | null): { reprocessingTax: number; salesTax: number } {
+/** The facility's reprocessing tax for one character, as the calculator estimates it. */
+function reprocessingTax(facility: Facility, character: CharacterData | null): number {
   const level = (skill: number) => character?.skills[skill] ?? 0;
   const standing =
     character && facility.owner !== null && facility.owner in character.standings
       ? effectiveStanding(character.standings[facility.owner], level(SKILL.connections), level(SKILL.diplomacy))
       : 0;
-  return { reprocessingTax: npcReprocessingTax(facility.take, standing), salesTax: salesTax(level(SKILL.accounting)) };
+  return npcReprocessingTax(facility.take, standing);
 }
 
 function expiry(order: EsiCharacterOrder): string {
@@ -228,12 +228,17 @@ export async function openOrders(userId: string, options: { fresh?: boolean; sig
     if (recipe) recipes.set(typeId, recipe);
   }
   const materialBooks = new Map<number, Map<number, Book>>();
+  // Jita 4-4's books for every item on order, wherever the order is: Jita buy is part of every floor.
+  const typeIds = [...new Set(orders.map((o) => o.type_id))];
+  const jita = HUBS.jita;
+  const jitaLocation: MarketLocation = { locationId: jita.locationId, regionId: jita.regionId, label: jita.label, structure: false };
+  let jitaBooks: Map<number, Book> | null = null;
   const reprocessed = [...byLocation].filter(([, here]) => here.some((o) => recipes.has(o.type_id))).map(([locationId]) => locationId);
-  // Skills and standings of the characters with orders to floor (the stations' owners known first), alongside the books.
+  // Skills and standings of the characters with orders (the stations' owners known first), alongside the books.
   const rates = (async () => {
     const at = await facilities(reprocessed, signal);
     const owners = [...new Set([...at.values()].map((f) => f.owner).filter((id) => id !== null))];
-    const who = new Set(orders.filter((o) => recipes.has(o.type_id)).map((o) => o.characterId));
+    const who = new Set(orders.map((o) => o.characterId));
     const read = new Map<number, CharacterData | null>();
     await Promise.all(
       profile
@@ -250,6 +255,13 @@ export async function openOrders(userId: string, options: { fresh?: boolean; sig
     );
     return { facilities: at, characters: read };
   })();
+  const jitaRead = byLocation.has(jita.locationId)
+    ? null
+    : locationPrices(jitaLocation, typeIds, userId, { signal }).catch((error: unknown) => {
+        console.warn("Jita book read failed", error);
+        warnings.push("Could not read Jita's buy orders; floors and ceilings are missing.");
+        return null;
+      });
   await Promise.all(
     [...byLocation].map(async ([locationId, here]) => {
       const structure = isStructure(locationId);
@@ -262,7 +274,8 @@ export async function openOrders(userId: string, options: { fresh?: boolean; sig
         // Anyone's market reader may serve the hub; for any other structure, only the viewer's own characters are known to dock there.
         ownReadersOnly: structure && !hub,
       };
-      const itemIds = [...new Set(here.map((o) => o.type_id))];
+      // Jita's read covers every item on order, for the Jita buy part of the floors.
+      const itemIds = locationId === jita.locationId ? typeIds : [...new Set(here.map((o) => o.type_id))];
       const materialIds = [...new Set(itemIds.flatMap((typeId) => recipes.get(typeId)?.materials.map(([m]) => m) ?? []))].filter(
         (typeId) => !itemIds.includes(typeId),
       );
@@ -286,18 +299,21 @@ export async function openOrders(userId: string, options: { fresh?: boolean; sig
           ? null
           : locationPrices(location, materialIds, userId, { signal }).catch((error: unknown) => {
               console.warn(`material prices read failed at ${locationId}`, error);
-              warnings.push(`Could not read material prices at ${location.label}; reprocess floors there are missing.`);
+              warnings.push(`Could not read material prices at ${location.label}; floors and ceilings there leave reprocessing out.`);
               return null;
             }),
       ]);
       if (prices) {
         books.set(locationId, prices);
         warnings.push(...prices.warnings);
+        if (locationId === jita.locationId && prices.available) jitaBooks = prices.books;
       }
-      const forMaterials = structure ? prices : materials;
-      if (forMaterials?.available) {
-        materialBooks.set(locationId, forMaterials.books);
-        if (!structure) warnings.push(...forMaterials.warnings);
+      // A material that is also on order here was read with the items.
+      if (structure ? prices?.available : materials?.available || (materialIds.length === 0 && prices?.available)) {
+        const merged = new Map(prices?.available ? prices.books : []);
+        if (materials?.available) for (const [typeId, book] of materials.books) merged.set(typeId, book);
+        materialBooks.set(locationId, merged);
+        if (materials) warnings.push(...materials.warnings);
       }
     }),
   );
@@ -314,33 +330,45 @@ export async function openOrders(userId: string, options: { fresh?: boolean; sig
     }),
   );
 
+  const fromJita = await jitaRead;
+  if (fromJita) {
+    if (fromJita.available) jitaBooks = fromJita.books;
+    warnings.push(...fromJita.warnings);
+  }
   const { facilities: facilityAt, characters: ratesOf } = await rates;
   const nameOf = new Map(profile.map((c) => [c.id, c.name]));
   const floorOf = (order: (typeof orders)[number]): OrderFloor | null => {
     const recipe = recipes.get(order.type_id);
     const materials = materialBooks.get(order.location_id);
     const facility = facilityAt.get(order.location_id);
-    if (!recipe || !materials || !facility) return null;
+    const meta = aboveMeta0(order.type_id);
     const character = ratesOf.get(order.characterId) ?? null;
-    const taxes = characterTaxes(facility, character);
-    const floor = reprocessFloor({
+    const sales = salesTax(character?.skills[SKILL.accounting] ?? 0);
+    const reprocess = recipe && materials && facility && !meta ? { recipe, materials, facility, tax: reprocessingTax(facility, character) } : null;
+    const floor = orderFloor({
       side: order.is_buy_order ? "buy" : "sell",
       price: order.price,
       units: order.volume_remain,
-      reprocess: recipe,
-      books: materials,
-      yields: facilityYields(facility.base, character ? reprocessSkills(character) : NO_SKILLS),
-      ...taxes,
+      salesTax: sales,
+      jita: jitaBooks?.get(order.type_id),
+      aboveMeta0: meta,
+      reprocess: reprocess && {
+        recipe: reprocess.recipe,
+        books: reprocess.materials,
+        yields: facilityYields(reprocess.facility.base, character ? reprocessSkills(character) : NO_SKILLS),
+        reprocessingTax: reprocess.tax,
+      },
     });
     if (!floor) return null;
+    const usesSkills = floor.reprocess !== null || floor.kind === "ceiling";
     const assumed = [
-      character
+      character || !usesSkills
         ? null
         : `${nameOf.get(order.characterId) ?? "This character"} does not allow reading skills and standings: no skills assumed`,
-      facility.assumed,
-      recipe.oreSkill !== null ? "no implant or structure rigs" : null,
+      floor.reprocess ? reprocess!.facility.assumed : null,
+      floor.reprocess && recipe!.oreSkill !== null ? "no implant or structure rigs" : null,
     ].filter((a) => a !== null);
-    return { ...floor, ...taxes, assumed };
+    return { ...floor, reprocessingTax: floor.reprocess ? reprocess!.tax : null, salesTax: sales, assumed };
   };
 
   const rows: OrderRow[] = orders.map((order) => {
@@ -373,7 +401,7 @@ export async function openOrders(userId: string, options: { fresh?: boolean; sig
         ? "Structure market not readable: a character of yours that can dock there must allow market reading"
         : "Order book not available right now";
       const own = ownAhead({ orderId: order.order_id, isBuy, price: order.price }, siblings, null);
-      return { ...base, status: "unknown", note: why, bestOther: null, unitsAhead: 0, daysAhead: null, suggest: null, corp: null, own, reprocess: floorOf(order) };
+      return { ...base, status: "unknown", note: why, bestOther: null, unitsAhead: 0, daysAhead: null, suggest: null, corp: null, own, floor: floorOf(order) };
     }
     const others = competitors(isBuy ? book.buy : book.sell, siblings);
     const own = ownAhead({ orderId: order.order_id, isBuy, price: order.price }, siblings, others[0]?.[0] ?? null);
@@ -389,7 +417,7 @@ export async function openOrders(userId: string, options: { fresh?: boolean; sig
       note: null,
       corp: theirs.length > 0 ? corpAhead(isBuy, order.price, others, theirs) : null,
       own,
-      reprocess: floorOf(order),
+      floor: floorOf(order),
     };
   });
   return { characters, orders: rows, warnings: [...new Set(warnings)], checkedAt: Date.now() };

@@ -13,7 +13,7 @@ import { historyRollover, salesPace } from "@/lib/industry/history";
 import { HUBS } from "@/lib/industry/hubs";
 import { booksFrom, type EsiOrder, hubPrices, PRICE_MAX_AGE_MS, structureMarketStatus } from "@/lib/industry/market";
 import { characterRates } from "@/lib/industry/character";
-import { ORE_SKILL_NAMES, reprocessing } from "@/lib/industry/materials";
+import { aboveMeta0, ORE_SKILL_NAMES, reprocessing } from "@/lib/industry/materials";
 import { columnPiles, type EsiHistoryDay, formatDays, paceFrom, saleTime, sellShare, timeSummaries } from "@/lib/industry/pace";
 import { parseItemList, quantityOf } from "@/lib/industry/parse";
 import {
@@ -170,6 +170,14 @@ describe("reprocessing", () => {
     expect(reprocessing(1230)).toMatchObject({ portionSize: 100, oreSkill: SIMPLE_ORE });
     expect(ORE_SKILL_NAMES[SIMPLE_ORE]).toBe("Simple Ore Processing");
     expect(reprocessing(44992)).toBeNull();
+  });
+
+  it("knows which items are above meta 0: Tech II, faction and named, not Tech I or ore", () => {
+    expect(aboveMeta0(2048)).toBe(true); // Damage Control II
+    expect(aboveMeta0(4027)).toBe(true); // Fleeting Compact Stasis Webifier, meta 1
+    expect(aboveMeta0(15681)).toBe(true); // Caldari Navy Ballistic Control System
+    expect(aboveMeta0(2046)).toBe(false); // Damage Control I
+    expect(aboveMeta0(1230)).toBe(false); // Veldspar
   });
 
   const emp = (quantity: number): AppraisalItem => ({ typeId: 185, name: "EMP S", quantity, reprocess: reprocessing(185) });

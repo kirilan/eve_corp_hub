@@ -31,13 +31,15 @@ export type OrderView = {
   bookAsOf: string | null;
   corp: { units: number; holdsBest: boolean } | null;
   own: { units: number; characterIds: number[]; holdsBest: boolean } | null;
-  reprocess: {
+  floor: {
     kind: "floor" | "ceiling";
     price: number;
     ratio: number;
-    rate: number;
-    partial: boolean;
-    reprocessingTax: number;
+    basis: "jita" | "reprocess";
+    jita: { price: number; partial: boolean } | null;
+    reprocess: { price: number; partial: boolean; rate: number } | null;
+    aboveMeta0: boolean;
+    reprocessingTax: number | null;
     salesTax: number;
     assumed: string[];
   } | null;
@@ -259,14 +261,16 @@ export function OrdersPanel({
         structures, as often as EVE updates them)
         {oldestBook ? ` (oldest used: ${eveTime(new Date(oldestBook))})` : ""}; a structure&apos;s market needs a character of
         yours that can dock there to allow market reading. EVE refreshes a character&apos;s order list every 20 minutes,
-        so a new or changed order can take that long to show, however often you sync. For items that reprocess,{" "}
-        <em>Floor / ceiling</em> is what one unit&apos;s materials fetch in the station&apos;s own buy orders, after the
-        character&apos;s reprocessing yield and tax (read from its skills and standings when it allows that, as on{" "}
+        so a new or changed order can take that long to show, however often you sync. <em>Floor / ceiling</em> is what
+        one unit fetches sold into Jita 4-4&apos;s buy orders (hauling left out), or for meta 0 items that reprocess, what
+        its materials fetch in the station&apos;s own buy orders after the character&apos;s reprocessing yield and tax (read
+        from its skills and standings when it allows that, as on{" "}
         <Link href="/industry" className="text-accent hover:underline">
           Industry
         </Link>
-        ): a sell order listed below its floor would bring more reprocessed, and a buy order above its ceiling (the same,
-        after sales tax) loses ISK if reprocessed. <em>vs floor</em> is the order&apos;s price as a percentage of it;{" "}
+        ) if that is more. Named, Tech II, faction and other items above meta 0 use Jita buy alone. A sell order listed
+        below its floor would bring more sold to Jita&apos;s buyers or reprocessed, and a buy order above its ceiling (the
+        same, after sales tax) loses ISK. <em>vs floor</em> is the order&apos;s price as a percentage of it;{" "}
         <span className="text-amber-400">⚠</span> marks an order whose suggested price would cross it. <em>Rival</em> shows{" "}
         <span className="text-sky-300">⇄</span> when another order of yours, from any of your characters, is priced ahead
         of one: you are competing with yourself. Undercut and outbid orders show <strong>bold</strong> until you copy their
@@ -323,12 +327,12 @@ const COLUMNS: DataColumn[] = [
     key: "floor",
     label: "Floor / ceiling",
     title:
-      "Items that reprocess: what one unit's materials fetch in this station's buy orders, after your reprocessing yield and tax. A sell order's floor (listed below it, reprocessing pays more); a buy order's ceiling, after sales tax too (bought above it, reprocessing loses)",
+      "What one unit fetches in Jita's buy orders or, for meta 0 items that reprocess, its materials in this station's buy orders after your yield and tax, whichever is more. A sell order's floor (listed below it, selling to Jita's buyers or reprocessing pays more); a buy order's ceiling, after sales tax too (bought above it, the item is worth less than it cost)",
   },
   {
     key: "vsFloor",
     label: "vs floor",
-    title: "The order's price as a percentage of its reprocess floor (sell) or ceiling (buy): a sell order under 100% or a buy order over 100% is past it",
+    title: "The order's price as a percentage of its floor (sell) or ceiling (buy): a sell order under 100% or a buy order over 100% is past it",
   },
   { key: "value", label: "Value left" },
   { key: "expires", label: "Expires", firstDir: 1 },
@@ -372,37 +376,44 @@ function rivalCell(o: OrderView, nameOf: (id: number) => string) {
 const pct = (fraction: number) => `${(fraction * 100).toFixed(fraction < 0.1 ? 1 : 0)}%`;
 
 /** A sell order under its floor, or a buy order over its ceiling. */
-const pastFloor = (o: OrderView) => o.reprocess !== null && (o.side === "sell" ? o.reprocess.ratio < 1 : o.reprocess.ratio > 1);
+const pastFloor = (o: OrderView) => o.floor !== null && (o.side === "sell" ? o.floor.ratio < 1 : o.floor.ratio > 1);
 /** The suggested price would take the order past its floor or ceiling. */
 const suggestPast = (o: OrderView) =>
-  o.reprocess !== null && o.suggest !== null && (o.side === "sell" ? o.suggest < o.reprocess.price : o.suggest > o.reprocess.price);
+  o.floor !== null && o.suggest !== null && (o.side === "sell" ? o.suggest < o.floor.price : o.suggest > o.floor.price);
 
 function floorCells(o: OrderView) {
-  const r = o.reprocess;
+  const r = o.floor;
   if (!r) {
     const none = { node: <span className="text-muted">–</span>, sort: null, copy: null };
     return { floor: none, vsFloor: none };
   }
   const name = r.kind === "floor" ? "floor" : "ceiling";
+  const partial = r.basis === "jita" ? r.jita?.partial : r.reprocess?.partial;
   const how = [
-    `Reprocess ${name}: ${formatIskExact(r.price)} a unit`,
-    `${pct(r.rate)} of the recipe after ${pct(r.reprocessingTax)} reprocessing tax`,
-    r.kind === "ceiling" ? `less ${pct(r.salesTax)} sales tax on the materials` : "the item and its materials pay the same sales tax",
-    "materials sold into this station's buy orders, for the units left",
-    r.partial ? "some materials have too few buyers here, so it counts only what sells" : null,
+    `${r.basis === "jita" ? "Jita buy" : "Reprocess"} ${name}: ${formatIskExact(r.price)} a unit`,
+    r.jita
+      ? `Jita buy ${formatIskExact(r.jita.price)} a unit for the units left${r.jita.partial ? " (too few buyers for all of them, so it counts only what sells)" : ""}`
+      : "no Jita buyers",
+    r.aboveMeta0
+      ? "above meta 0: reprocessing not considered"
+      : r.reprocess
+        ? `reprocessed ${formatIskExact(r.reprocess.price)} a unit: ${pct(r.reprocess.rate)} of the recipe after ${pct(r.reprocessingTax ?? 0)} reprocessing tax, materials sold into this station's buy orders${r.reprocess.partial ? " (some have too few buyers here, so it counts only what sells)" : ""}`
+        : null,
+    r.kind === "ceiling" ? `less ${pct(r.salesTax)} sales tax` : "the item and what it is sold as pay the same sales tax",
     ...r.assumed,
   ].filter(Boolean);
   const past = pastFloor(o);
   const crossing = suggestPast(o);
   const suggestNote = crossing
-    ? `The suggested ${formatIsk(o.suggest!)} is ${o.side === "sell" ? "below the floor" : "above the ceiling"}: reprocessing would pay more than matching it.`
+    ? `The suggested ${formatIsk(o.suggest!)} is ${o.side === "sell" ? "below the floor" : "above the ceiling"}: ${r.basis === "jita" ? "Jita's buyers pay" : "reprocessing would pay"} more than matching it.`
     : null;
   return {
     floor: {
       node: (
-        <span className={r.partial ? "text-muted" : undefined}>
+        <span className={partial ? "text-muted" : undefined}>
           {formatIsk(r.price)}
-          {r.partial ? "*" : ""}
+          {partial ? "*" : ""}
+          <span className="ml-1 text-[10px] text-muted">{r.basis === "jita" ? "Jita" : "repro"}</span>
         </span>
       ),
       sort: r.price,
@@ -419,11 +430,11 @@ function floorCells(o: OrderView) {
       sort: r.ratio,
       copy: pct(r.ratio),
       title: [
-        `Price is ${pct(r.ratio)} of the reprocess ${name}`,
+        `Price is ${pct(r.ratio)} of the ${name}`,
         past
           ? o.side === "sell"
-            ? "below it: the item brings less sold than reprocessed"
-            : "above it: the item is worth less reprocessed than it costs"
+            ? `below it: the item brings less sold here than ${r.basis === "jita" ? "sold to Jita's buyers" : "reprocessed"}`
+            : `above it: the item is worth less ${r.basis === "jita" ? "sold to Jita's buyers" : "reprocessed"} than it costs`
           : null,
         suggestNote,
       ]
@@ -583,7 +594,7 @@ export function OrdersTable({
       columns={COLUMNS.filter(
         (c) =>
           (c.key !== "corp" || showCorp || orders.some((o) => o.own)) &&
-          ((c.key !== "floor" && c.key !== "vsFloor") || orders.some((o) => o.reprocess)),
+          ((c.key !== "floor" && c.key !== "vsFloor") || orders.some((o) => o.floor)),
       )}
       onCopy={(row, column) => {
         if (column === "item" && row.data && isUnread(row.data)) markRead(row.data);
