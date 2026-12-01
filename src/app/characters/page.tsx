@@ -34,6 +34,8 @@ const FEATURE_LABELS: Record<Feature, { on: string; off: string; grant: string }
   skills: { on: "Skills & standings allowed", off: "No skills access", grant: "Allow skills & standings" },
   orders: { on: "Order tracking allowed", off: "No order access", grant: "Allow order tracking" },
   industry: { on: "Industry tracking allowed", off: "No industry access", grant: "Allow industry tracking" },
+  assets: { on: "Asset reading allowed", off: "No asset access", grant: "Allow asset reading" },
+  corpWallet: { on: "Corp wallet allowed", off: "No corp wallet access", grant: "Allow corp wallet" },
 };
 
 export default function CharactersPage({ searchParams }: PageProps<"/characters">) {
@@ -61,7 +63,14 @@ export default function CharactersPage({ searchParams }: PageProps<"/characters"
           ahead of the other. They are told only that it is a corp member, never which one. Turning sharing off
           deletes what was kept.{" "}
           <em>Industry tracking</em> reads the character&apos;s industry jobs and blueprints, so an item it built is costed
-          from the materials that went into it; it works with the income tracker.
+          from the materials that went into it; it works with the income tracker.{" "}
+          <em>Asset reading</em> counts what the character still owns (hangars, containers, cargo and open sell
+          orders, not fitted modules), so stock it bought and has not sold stops counting once it was used, fitted,
+          reprocessed, contracted or lost; only the number of units of items you bought or built is kept, not where
+          they are. It includes reading open orders. <em>Corp wallet</em> brings the wallets of the character&apos;s
+          corporation into Personal income when its roles let it read them in game (Accountant, Junior Accountant or
+          Director): income, charges and market trades of every division, shown only to you and to other members
+          whose own characters can read them too.
           Revoking access keeps the history already collected until you delete it on the{" "}
           <Link href="/income" className="text-accent hover:underline">Personal income</Link> page; unlinking a
           character deletes it.

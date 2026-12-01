@@ -16,6 +16,7 @@ export function hrefWith(filters: Filters, change: Partial<Filters>, hash?: stri
   if (next.stack !== "character") params.set("stack", next.stack);
   if (next.expenses) params.set("exp", "1");
   for (const id of next.characterIds) params.append("c", String(id));
+  if (!next.corp) params.set("corp", "0");
   // A bucket only means something in the range and grouping it was picked in.
   if (next.at && !("range" in change) && !("grouping" in change)) params.set("at", next.at);
   if (next.tradeView !== "category") params.set("tv", next.tradeView);
@@ -32,6 +33,7 @@ export function HiddenFilters({ filters }: { filters: Filters }) {
   for (const source of filters.sources) fields.push(["s", source]);
   if (filters.stack !== "character") fields.push(["stack", filters.stack]);
   if (filters.expenses) fields.push(["exp", "1"]);
+  if (!filters.corp) fields.push(["corp", "0"]);
   if (filters.at) fields.push(["at", filters.at]);
   if (filters.tradeView !== "category") fields.push(["tv", filters.tradeView]);
   if (filters.category !== null) fields.push(["cat", String(filters.category)]);

@@ -127,6 +127,13 @@
       "when": 1795674618710,
       "tag": "0017_pvp_comp_caps",
       "breakpoints": true
+    },
+    {
+      "idx": 18,
+      "version": "7",
+      "when": 1796128187165,
+      "tag": "0018_stock_and_corp_wallets",
+      "breakpoints": true
     }
   ]
 }

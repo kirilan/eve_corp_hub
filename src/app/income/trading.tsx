@@ -119,10 +119,23 @@ function Unmatched({ figures }: { figures: SaleFigures }) {
  * Trade performance: which trades made money and which lost it, from what each item was bought for.
  * Follows the page's range, grouping and characters, and the chart bucket being looked into.
  */
-export async function Trading({ userId, filters, from, to }: { userId: string; filters: Filters; from: string; to: string }) {
-  const report = await tradeReport(userId, { from, to, grouping: filters.grouping, characterIds: filters.characterIds, at: filters.at });
+export async function Trading({
+  userId,
+  filters,
+  from,
+  to,
+  corporationIds,
+}: {
+  userId: string;
+  filters: Filters;
+  from: string;
+  to: string;
+  // Corporation wallets shown beside the characters.
+  corporationIds: number[];
+}) {
+  const report = await tradeReport(userId, { from, to, grouping: filters.grouping, characterIds: filters.characterIds, corporationIds, at: filters.at });
   const { totals, rangeTotals } = report;
-  const nothing = rangeTotals.sold === 0 && report.holdings.length === 0 && report.excluded.length === 0;
+  const nothing = rangeTotals.sold === 0 && report.holdings.length === 0 && report.gone.length === 0 && report.excluded.length === 0;
 
   return (
     <section id="trading" className="scroll-mt-4 space-y-4">
@@ -142,7 +155,15 @@ export async function Trading({ userId, filters, from, to }: { userId: string; f
           {rangeTotals.sold > 0 && <TradeChart report={report} filters={filters} />}
           <Breakdown report={report} filters={filters} totals={totals} />
           <IndustrySummary industry={report.industry} />
-          <Unsold holdings={report.holdings} names={report.categoryNames} excluded={report.excluded} now={report.asOf.getTime()} />
+          <Unsold
+            holdings={report.holdings}
+            gone={report.gone}
+            unchecked={report.unchecked}
+            corporations={corporationIds.length > 0}
+            names={report.categoryNames}
+            excluded={report.excluded}
+            now={report.asOf.getTime()}
+          />
         </>
       )}
       <p className="max-w-5xl text-xs text-muted">
@@ -154,7 +175,8 @@ export async function Trading({ userId, filters, from, to }: { userId: string; f
         matched units sold for, less what they cost and the sales tax on them. Units with no purchase or build on record
         (loot, items bought before tracking began or moved in by contract) are counted as sales but not as profit.
         Broker fees are charged when an order is placed or changed, so they come off the total, not off any one item.
-        Trades between your own characters are left out.
+        Trades between your own characters are left out. A corporation wallet is matched on its own: its sales
+        against its own purchases, and trades between it and your characters are left out.
       </p>
     </section>
   );
@@ -380,17 +402,23 @@ const FIGURE_COLUMNS: DataColumn[] = [
 ];
 
 /**
- * What was bought and has not sold yet, valued at what it cost and at EVE's average price. Some of
- * it was never meant for sale (a ship, its fit): marking an item "not for trade" takes it out of
- * trade performance altogether.
+ * What was bought and has not sold yet, valued at what it cost and at EVE's average price, capped
+ * at what the characters still own where they allow asset reading. Some of it was never meant for
+ * sale (a ship, its fit): marking an item "not for trade" takes it out of trade performance altogether.
  */
 function Unsold({
   holdings,
+  gone,
+  unchecked,
+  corporations,
   names,
   excluded,
   now,
 }: {
   holdings: HoldingRow[];
+  gone: HoldingRow[];
+  unchecked: { id: number; name: string }[];
+  corporations: boolean;
   names: Record<number, string>;
   excluded: { typeId: number; name: string }[];
   now: number;
@@ -419,7 +447,7 @@ function Unsold({
         )}
       </div>
       {holdings.length === 0 ? (
-        <p className="text-sm text-muted">Everything bought or built in this view has sold or went into a job.</p>
+        <p className="text-sm text-muted">Everything bought or built in this view has sold, went into a job, or is gone.</p>
       ) : (
         <DataTable
           id="trade-unsold"
@@ -482,9 +510,27 @@ function Unsold({
           })}
         />
       )}
+      {gone.length > 0 && <Gone gone={gone} names={names} />}
       <p className="max-w-5xl text-xs text-muted">
-        Only market trades and industry jobs are seen: stock that was fitted, used, reprocessed, sold by contract or lost
-        still shows here.
+        Each update counts what your characters still own of what they bought or built: hangars, containers, cargo and
+        open sell orders, not modules fitted to a ship. Units no longer there were fitted, used, reprocessed, contracted
+        or lost: they leave this list, oldest first, and are listed under <em>Used or gone</em>. Purchases from the hour
+        before a count are kept until the next one.
+        {unchecked.length > 0 && (
+          <>
+            {" "}
+            <span className="text-amber-400">
+              Not checked: {unchecked.map((c) => c.name).join(", ")}.
+            </span>{" "}
+            Choose <em>Allow asset reading</em> on{" "}
+            <Link href="/characters" className="text-accent hover:underline">
+              Characters
+            </Link>{" "}
+            for {unchecked.length === 1 ? "it" : "them"}, or what {unchecked.length === 1 ? "it" : "they"} used or lost keeps
+            waiting here.
+          </>
+        )}
+        {corporations && " Corporation wallets' stock is not listed: corporation hangars and jobs are not read."}{" "}
         Mark items you bought to use as <em>Not for trade</em> to leave them out of trade performance altogether.
       </p>
       {excluded.length > 0 && (
@@ -507,5 +553,60 @@ function Unsold({
         </details>
       )}
     </div>
+  );
+}
+
+/** Stock bought or built that the characters no longer own: what it cost, per item, most first. */
+function Gone({ gone, names }: { gone: HoldingRow[]; names: Record<number, string> }) {
+  const cost = gone.reduce((sum, h) => sum + h.cost, 0);
+  const count = gone.reduce((sum, h) => sum + h.quantity, 0);
+  return (
+    <details className="text-sm">
+      <summary className="cursor-pointer text-muted hover:text-foreground">
+        Used or gone: {units(count)} unit{count === 1 ? "" : "s"} of {gone.length} item{gone.length === 1 ? "" : "s"}, cost {formatIsk(cost)}
+      </summary>
+      <div className="mt-2">
+        <DataTable
+          id="trade-gone"
+          maxHeight="max-h-80"
+          searchPlaceholder="Search items"
+          columns={[
+            { key: "name", label: "Item", left: true },
+            { key: "category", label: "Category", left: true },
+            { key: "units", label: "Units" },
+            { key: "cost", label: "Cost" },
+            { key: "bought", label: "Bought", firstDir: -1, title: "When the newest of these units was bought or built" },
+          ]}
+          rows={gone.map((h) => {
+            const day = h.newest.toISOString().slice(0, 10);
+            return {
+              key: h.typeId,
+              cells: {
+                name: {
+                  node: (
+                    <>
+                      {h.name}
+                      <Built built={h.built} of={h.quantity} />
+                    </>
+                  ),
+                  sort: h.name,
+                  copy: h.name,
+                  title: h.name,
+                  className: "max-w-72 truncate",
+                },
+                category: { node: names[h.categoryId], sort: names[h.categoryId] ?? null, copy: names[h.categoryId] ?? null, className: "text-muted" },
+                units: { node: units(h.quantity), sort: h.quantity, copy: String(h.quantity) },
+                cost: { ...iskCell(h.cost, <Cost cost={h.cost} estimated={h.estimated} />), title: undefined },
+                bought: { node: day, sort: h.newest.getTime(), copy: day },
+              },
+            };
+          })}
+        />
+      </div>
+      <p className="mt-2 max-w-5xl text-xs text-muted">
+        What it cost is not taken off trade profit: it was not sold. Bought something to use and it shows here? That is
+        what it should do; mark it <em>Not for trade</em> to leave its purchases out of trade performance too.
+      </p>
+    </details>
   );
 }

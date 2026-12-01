@@ -1,7 +1,7 @@
 import "server-only";
 import { and, asc, eq, inArray, isNull, lt, or, type SQL } from "drizzle-orm";
 import { db, type Tx } from "@/db";
-import { type Character, characters, corporationDirectors, sharedOrders, users, walletSyncs } from "@/db/schema";
+import { type Character, characters, characterStock, corporationDirectors, corpWalletAccess, sharedOrders, users, walletSyncs } from "@/db/schema";
 import { decrypt, encrypt } from "@/lib/crypto";
 import { affiliations, type Affiliation } from "@/lib/eve/esi";
 import { hasFeature, revokeRefreshToken, type TokenResponse, type VerifiedCharacter } from "@/lib/eve/sso";
@@ -147,6 +147,9 @@ export async function revokeCharacterScopes(userId: string, characterId: number)
       .set({ scopes: [], refreshTokenEnc: null, accessTokenEnc: null, accessTokenExpiresAt: null, tokenError: null, shareOrdersWithCorp: false })
       .where(eq(characters.id, characterId));
     await tx.delete(sharedOrders).where(eq(sharedOrders.characterId, characterId));
+    // Without the scopes nothing reads these again: the stock count and the corp wallet check go too.
+    await tx.delete(characterStock).where(eq(characterStock.characterId, characterId));
+    await tx.delete(corpWalletAccess).where(eq(corpWalletAccess.characterId, characterId));
     await tx.update(walletSyncs).set({ leaseId: null, leaseExpiresAt: null }).where(eq(walletSyncs.characterId, characterId));
     return character.refreshTokenEnc;
   });

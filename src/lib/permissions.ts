@@ -136,3 +136,17 @@ export function sharesOrdersWith(mine: OrderSharer, theirs: OrderSharer): boolea
     theirs.ordersAllowed
   );
 }
+
+// Corporation roles that read the corporation's wallet journal and transactions in game (and on ESI).
+export const CORP_WALLET_ROLES = ["Director", "Accountant", "Junior_Accountant"] as const;
+
+// NPC corporations have ids 1,000,000 to 1,999,999, and no wallet a member can read.
+const FIRST_PLAYER_CORPORATION = 2_000_000;
+
+/**
+ * Whether a character's corporation roles let it read the corporation's wallets. Drydock shows a
+ * corporation's wallet only through such a character, and only to that character's profile.
+ */
+export function canReadCorpWallet(corporationId: number | null, roles: readonly string[]): boolean {
+  return corporationId !== null && corporationId >= FIRST_PLAYER_CORPORATION && roles.some((role) => (CORP_WALLET_ROLES as readonly string[]).includes(role));
+}

@@ -32,6 +32,15 @@ export const FEATURE_SCOPES = {
   // Personal income: the character's industry jobs and blueprints, so trade profit can cost what it
   // built from the materials it used. Read with the wallet sync; only jobs and blueprint ME/TE are kept.
   industry: ["esi-industry.read_character_jobs.v1", "esi-characters.read_blueprints.v1"],
+  // Personal income: what the character still owns, so stock bought and not sold drops what was
+  // used, fitted, reprocessed, contracted or lost. Items on sell orders leave the hangar, so the
+  // count needs the open orders too. Read with the wallet sync; only units per item type the
+  // profile bought or built are kept, never where they are.
+  assets: ["esi-assets.read_assets.v1", "esi-markets.read_character_orders.v1"],
+  // Personal income: the wallet divisions of the character's corporation, when its roles allow
+  // reading them (Accountant, Junior Accountant or Director). Read with the wallet sync; kept like
+  // the character's own income, and shown only to profiles with a character that can read them.
+  corpWallet: ["esi-wallet.read_corporation_wallets.v1", "esi-characters.read_corporation_roles.v1"],
 } as const satisfies Record<string, readonly string[]>;
 
 export type Feature = keyof typeof FEATURE_SCOPES;

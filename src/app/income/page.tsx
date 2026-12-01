@@ -5,7 +5,7 @@ import { Suspense } from "react";
 import { type ChartSeries, IncomeChart } from "@/components/income/income-chart";
 import { SignInButton } from "@/components/sign-in-button";
 import { getViewer } from "@/lib/auth/viewer";
-import { entityNames, portraitUrl } from "@/lib/eve/names";
+import { corporationLogoUrl, entityNames, portraitUrl } from "@/lib/eve/names";
 import { type DataCell, DataTable } from "@/components/data-table/data-table";
 import { formatBucket, formatIsk, formatIskExact, formatPlain } from "@/lib/income/format";
 import {
@@ -18,9 +18,9 @@ import {
   type Range,
   topSystems,
   trackedCharacters,
-  type TrackedCharacter,
 } from "@/lib/income/report";
 import { type Expense, EXPENSE_LABELS, EXPENSES, RATTING, type Source, SOURCE_LABELS, SOURCES } from "@/lib/income/sources";
+import { corpWalletChecks, type CorpWallet, readableCorpWallets } from "@/lib/income/corp";
 import { syncStaleIncome } from "@/lib/income/sync";
 import { bucketEnd } from "@/lib/trade/report";
 import { deleteHistory } from "./actions";
@@ -46,7 +46,8 @@ export default function IncomePage({ searchParams }: PageProps<"/income">) {
         <h1 className="text-2xl font-semibold">Personal income</h1>
         <p className="mt-1 max-w-2xl text-sm text-muted">
           What came into your characters&apos; wallets, in EVE time (UTC): bounties and ESS payouts, mission rewards,
-          market and contract sales, and other rewards. ISK moved between characters is not income and is left out. EVE
+          market and contract sales, and other rewards. Corporation wallets your characters can read in game join in
+          when a character allows <em>Corp wallet</em>. ISK moved between characters is not income and is left out. EVE
           keeps 30 days of wallet journal, so history reaches 30 days back from when a character started tracking and
           grows from there.
         </p>
@@ -98,10 +99,21 @@ async function Income({ searchParams }: { searchParams: Promise<Params> }) {
     );
   }
 
+  const [wallets, checks] = await Promise.all([readableCorpWallets(viewer.userId), corpWalletChecks(viewer.userId)]);
+  const corpNames = await entityNames([...wallets.map((w) => w.corporationId), ...[...checks.values()].map((c) => c.corporationId)]);
+  const corpName = (id: number) => corpNames[id] ?? `Corporation ${id}`;
+  // Corporation wallets are owners of their own beside the characters: in the filter, the chart and the tables.
+  const owners: Owner[] = [
+    ...relevant.map((c) => ({ id: c.id, name: c.name, corp: false })),
+    ...wallets.map((w) => ({ id: w.corporationId, name: `${corpName(w.corporationId)} (corp)`, corp: true })),
+  ];
   const parsed = parseFilters(await searchParams);
-  const own = new Set(relevant.map((c) => c.id));
+  const own = new Set(owners.map((o) => o.id));
   const filters: Filters = { ...parsed, characterIds: parsed.characterIds.filter((id) => own.has(id)) };
-  const report = await incomeReport(viewer.userId, filters);
+  const shownCorps = filters.corp
+    ? wallets.map((w) => w.corporationId).filter((id) => filters.characterIds.length === 0 || filters.characterIds.includes(id))
+    : [];
+  const report = await incomeReport(viewer.userId, filters, undefined, shownCorps);
   // A bucket from another range or grouping (an old link) looks into nothing.
   const selected = report.buckets.find((bucket) => bucket.key === filters.at) ?? null;
   filters.at = selected?.key ?? null;
@@ -111,9 +123,9 @@ async function Income({ searchParams }: { searchParams: Promise<Params> }) {
   const systemNames = await entityNames([...systems, ...bucketSystems].map((s) => s.solarSystemId));
 
   // Colour follows the character, by its place in the profile, so filtering never repaints anyone.
-  const byId = new Map(relevant.map((c) => [c.id, c]));
-  const slotOf = new Map(relevant.map((c, i) => [c.id, i]));
-  const folds = relevant.length > PALETTE.length;
+  const byId = new Map(owners.map((o) => [o.id, o]));
+  const slotOf = new Map(owners.map((o, i) => [o.id, i]));
+  const folds = owners.length > PALETTE.length;
   const colorOf = (id: number) => {
     const slot = slotOf.get(id) ?? Infinity;
     return folds && slot >= PALETTE.length - 1 ? OTHER_COLOR : (PALETTE[slot] ?? OTHER_COLOR);
@@ -164,7 +176,7 @@ async function Income({ searchParams }: { searchParams: Promise<Params> }) {
 
   return (
     <div className="space-y-6">
-      <FilterBar filters={filters} characters={relevant} colorOf={colorOf} />
+      <FilterBar filters={filters} owners={owners} colorOf={colorOf} />
 
       {filters.expenses ? (
         <dl className="grid grid-cols-2 gap-3 sm:grid-cols-4">
@@ -296,7 +308,7 @@ async function Income({ searchParams }: { searchParams: Promise<Params> }) {
         <BucketBreakdown
           bucket={selected}
           filters={filters}
-          names={Object.fromEntries(relevant.map((c) => [c.id, c.name]))}
+          names={Object.fromEntries(owners.map((o) => [o.id, o.name]))}
           colorOf={colorOf}
           systems={bucketSystems.map((s) => ({ ...s, name: systemNames[s.solarSystemId] ?? `System ${s.solarSystemId}` }))}
           trading={trading}
@@ -304,7 +316,7 @@ async function Income({ searchParams }: { searchParams: Promise<Params> }) {
       )}
 
       <section className="space-y-3">
-        <h2 className="font-medium">Per character</h2>
+        <h2 className="font-medium">{wallets.length > 0 ? "Per character and corp wallet" : "Per character"}</h2>
         <DataTable
           id="income-characters"
           searchPlaceholder="Search characters"
@@ -354,7 +366,14 @@ async function Income({ searchParams }: { searchParams: Promise<Params> }) {
                       title="Show only this character"
                     >
                       <span className="inline-block size-2.5 shrink-0 rounded-sm" style={{ background: colorOf(c.characterId) }} />
-                      <Image src={portraitUrl(c.characterId, 32)} alt="" width={20} height={20} unoptimized className="shrink-0 rounded" />
+                      <Image
+                        src={byId.get(c.characterId)?.corp ? corporationLogoUrl(c.characterId) : portraitUrl(c.characterId, 32)}
+                        alt=""
+                        width={20}
+                        height={20}
+                        unoptimized
+                        className="shrink-0 rounded"
+                      />
                       {name}
                     </Link>
                   ),
@@ -384,7 +403,7 @@ async function Income({ searchParams }: { searchParams: Promise<Params> }) {
         )}
       </section>
 
-      {trading && <Trading userId={viewer.userId} filters={filters} from={report.from} to={report.to} />}
+      {trading && <Trading userId={viewer.userId} filters={filters} from={report.from} to={report.to} corporationIds={shownCorps} />}
 
       <section id="orders" className="scroll-mt-4 space-y-3">
         <h2 className="font-medium">Open market orders</h2>
@@ -451,6 +470,11 @@ async function Income({ searchParams }: { searchParams: Promise<Params> }) {
                 )}
               </span>
               {c.historyFrom && <span className="text-xs text-muted">History from {c.historyFrom.toISOString().slice(0, 10)}</span>}
+              {checks.get(c.id)?.allowed === false && (
+                <span className="text-xs text-muted" title="Accountant, Junior Accountant or Director reads the corporation's wallets">
+                  No wallet role in {corpName(checks.get(c.id)!.corporationId)}
+                </span>
+              )}
               {c.entries > 0 && (
                 <details className="text-xs">
                   <summary className="cursor-pointer text-muted hover:text-red-300">Delete history…</summary>
@@ -465,10 +489,16 @@ async function Income({ searchParams }: { searchParams: Promise<Params> }) {
               )}
             </li>
           ))}
+          {wallets.map((w) => (
+            <CorpWalletLine key={w.corporationId} wallet={w} name={corpName(w.corporationId)} via={w.characterIds.map((id) => byId.get(id)?.name ?? String(id))} />
+          ))}
         </ul>
         <p className="max-w-5xl text-xs text-muted">
           Updated when you open this page (at most hourly, as EVE refreshes wallet data hourly) and once a day for every
           tracking character. Turn tracking on or off on <Link href="/characters" className="text-accent hover:underline">Characters</Link>.
+          A corporation wallet shows while one of your characters is in that corporation, allows <em>Corp wallet</em>
+          and holds a role that reads its wallets in game (Accountant, Junior Accountant or Director); its history is
+          deleted once no Drydock user&apos;s character can read it.
         </p>
       </section>
     </div>
@@ -476,19 +506,44 @@ async function Income({ searchParams }: { searchParams: Promise<Params> }) {
 }
 
 
+/** A wallet the page shows: a character's, or a corporation's that one of the profile's characters reads. */
+type Owner = { id: number; name: string; corp: boolean };
+
+function CorpWalletLine({ wallet, name, via }: { wallet: CorpWallet; name: string; via: string[] }) {
+  return (
+    <li className="flex flex-wrap items-center gap-x-4 gap-y-2 p-3">
+      <span className="flex min-w-40 flex-1 items-center gap-2 font-medium">
+        <Image src={corporationLogoUrl(wallet.corporationId)} alt="" width={20} height={20} unoptimized className="rounded" />
+        {name} <span className="text-xs font-normal text-muted">corp wallet, through {via.join(", ")}</span>
+      </span>
+      <span className="text-xs">
+        {wallet.error ? (
+          <span className="text-amber-400">{wallet.error}</span>
+        ) : wallet.syncedAt ? (
+          <span className="text-muted">Updated {eveTime(wallet.syncedAt)}</span>
+        ) : (
+          <span className="text-muted">Waiting for first update</span>
+        )}
+      </span>
+      {wallet.historyFrom && <span className="text-xs text-muted">History from {wallet.historyFrom.toISOString().slice(0, 10)}</span>}
+    </li>
+  );
+}
+
 /**
  * Range, grouping and sources are links; characters are a plain GET form, so every filter works
  * without JavaScript and every view has its own URL.
  */
 function FilterBar({
   filters,
-  characters,
+  owners,
   colorOf,
 }: {
   filters: Filters;
-  characters: TrackedCharacter[];
+  owners: Owner[];
   colorOf: (id: number) => string;
 }) {
+  const corps = owners.some((o) => o.corp);
   const selected = (id: number) => filters.characterIds.length === 0 || filters.characterIds.includes(id);
   return (
     <div className="space-y-3">
@@ -530,17 +585,27 @@ function FilterBar({
             {SOURCE_LABELS[source]}
           </Chip>
         ))}
+        {corps && (
+          <>
+            <span className="mx-1 h-5 w-px bg-border" aria-hidden />
+            <Chip href={hrefWith(filters, { corp: !filters.corp })} active={filters.corp}>
+              {filters.corp ? "✓ " : ""}Corp wallets
+            </Chip>
+          </>
+        )}
       </div>
-      {characters.length > 1 && (
+      {owners.length > 1 && (
         <form className="flex flex-wrap items-center gap-x-4 gap-y-2 text-sm">
           <HiddenFilters filters={filters} />
-          {characters.map((c) => (
-            <label key={c.id} className="flex items-center gap-1.5">
-              <input type="checkbox" name="c" value={c.id} defaultChecked={selected(c.id)} className="accent-[var(--accent)]" />
-              {filters.stack === "character" && <span className="inline-block size-2.5 rounded-sm" style={{ background: colorOf(c.id) }} />}
-              {c.name}
-            </label>
-          ))}
+          {owners
+            .filter((o) => !o.corp || filters.corp)
+            .map((o) => (
+              <label key={o.id} className="flex items-center gap-1.5">
+                <input type="checkbox" name="c" value={o.id} defaultChecked={selected(o.id)} className="accent-[var(--accent)]" />
+                {filters.stack === "character" && <span className="inline-block size-2.5 rounded-sm" style={{ background: colorOf(o.id) }} />}
+                {o.name}
+              </label>
+            ))}
           <button className="rounded border border-border px-3 py-1 hover:border-accent">Apply</button>
           {filters.characterIds.length > 0 && (
             <Link href={hrefWith(filters, { characterIds: [] })} scroll={false} className="text-muted hover:text-foreground">

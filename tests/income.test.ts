@@ -150,13 +150,15 @@ describe("buildReport", () => {
 describe("parseFilters", () => {
   it("defaults, picks a grouping that suits the range, and ignores junk", () => {
     expect(parseFilters({})).toEqual({
-      range: "30d", grouping: "day", characterIds: [], sources: [], stack: "character", expenses: false, at: null, tradeView: "category", category: null,
+      range: "30d", grouping: "day", characterIds: [], corp: true, sources: [], stack: "character", expenses: false, at: null, tradeView: "category", category: null,
     });
+    expect(parseFilters({ corp: "0" }).corp).toBe(false);
     expect(parseFilters({ range: "1y" }).grouping).toBe("week");
     expect(parseFilters({ range: "1y", group: "month", c: ["5", "x", "5", "-1"], s: ["market", "ess", "loot"], stack: "source", exp: "1" })).toEqual({
       range: "1y",
       grouping: "month",
       characterIds: [5],
+      corp: true,
       sources: ["ess", "market"],
       stack: "source",
       expenses: true,

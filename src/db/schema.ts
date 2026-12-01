@@ -375,6 +375,100 @@ export const tradeExclusions = pgTable(
   (t) => [primaryKey({ columns: [t.userId, t.typeId] })],
 );
 
+/**
+ * What a character that allows asset reading owns of each item type the profile bought or built:
+ * hangars, containers and cargo, plus units on its open sell orders; not modules fitted to a ship.
+ * Replaced on every read. Unsold stock is capped at it, so what was used, fitted, reprocessed,
+ * contracted or lost stops waiting to be sold. Deleted with the character and when access is revoked.
+ */
+export const characterStock = pgTable(
+  "character_stock",
+  {
+    characterId: eveId("character_id")
+      .notNull()
+      .references(() => characters.id, { onDelete: "cascade" }),
+    typeId: eveId("type_id").notNull(),
+    quantity: bigint("quantity", { mode: "number" }).notNull(),
+  },
+  (t) => [primaryKey({ columns: [t.characterId, t.typeId] })],
+);
+
+/**
+ * Whether a character that allows corp wallet reading holds a role that reads its corporation's
+ * wallets, as of the last sync. The corporation's wallet is shown only through such a character,
+ * and only while it is still in that corporation. Deleted with the character and on revoke.
+ */
+export const corpWalletAccess = pgTable(
+  "corp_wallet_access",
+  {
+    characterId: eveId("character_id")
+      .primaryKey()
+      .references(() => characters.id, { onDelete: "cascade" }),
+    corporationId: eveId("corporation_id").notNull(),
+    // Accountant, Junior Accountant or Director.
+    allowed: boolean("allowed").notNull(),
+    checkedAt: timestamp("checked_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (t) => [index("corp_wallet_access_corporation_idx").on(t.corporationId)],
+);
+
+/**
+ * Income and charge lines of corporation wallet divisions, as `walletEntries` keeps them for a
+ * character. Belongs to the corporation, not to a profile: kept while some character can read it
+ * (see `corpWalletAccess`) and deleted when none can.
+ */
+export const corpWalletEntries = pgTable(
+  "corp_wallet_entries",
+  {
+    corporationId: eveId("corporation_id").notNull(),
+    division: smallint("division").notNull(),
+    journalId: eveId("journal_id").notNull(),
+    date: timestamp("date", { withTimezone: true }).notNull(),
+    refType: text("ref_type").notNull(),
+    amount: isk("amount").notNull(),
+    tax: isk("tax").notNull().default(0),
+    solarSystemId: eveId("solar_system_id"),
+    transactionId: eveId("transaction_id"),
+  },
+  (t) => [
+    primaryKey({ columns: [t.corporationId, t.division, t.journalId] }),
+    index("corp_wallet_entries_corporation_date_idx").on(t.corporationId, t.date),
+  ],
+);
+
+/** Market transactions of corporation wallet divisions, as `walletTransactions` keeps them for a character. */
+export const corpWalletTransactions = pgTable(
+  "corp_wallet_transactions",
+  {
+    corporationId: eveId("corporation_id").notNull(),
+    division: smallint("division").notNull(),
+    transactionId: eveId("transaction_id").notNull(),
+    date: timestamp("date", { withTimezone: true }).notNull(),
+    typeId: eveId("type_id").notNull(),
+    quantity: integer("quantity").notNull(),
+    unitPrice: isk("unit_price").notNull(),
+    isBuy: boolean("is_buy").notNull(),
+    locationId: eveId("location_id").notNull(),
+    clientId: eveId("client_id").notNull(),
+    journalRefId: eveId("journal_ref_id").notNull(),
+  },
+  (t) => [
+    primaryKey({ columns: [t.corporationId, t.division, t.transactionId] }),
+    index("corp_wallet_transactions_corporation_date_idx").on(t.corporationId, t.date),
+  ],
+);
+
+/** Corporation wallet sync state, one row per corporation, claimed like `walletSyncs`. */
+export const corpWalletSyncs = pgTable("corp_wallet_syncs", {
+  corporationId: eveId("corporation_id").primaryKey(),
+  historyFrom: timestamp("history_from", { withTimezone: true }),
+  syncedAt: timestamp("synced_at", { withTimezone: true }),
+  attemptedAt: timestamp("attempted_at", { withTimezone: true }).notNull().defaultNow(),
+  leaseId: uuid("lease_id"),
+  leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
+  error: text("error"),
+});
+
 /** Wallet journal sync state per character, from its first sync attempt on. */
 export const walletSyncs = pgTable("wallet_syncs", {
   characterId: eveId("character_id")
@@ -389,6 +483,8 @@ export const walletSyncs = pgTable("wallet_syncs", {
   leaseExpiresAt: timestamp("lease_expires_at", { withTimezone: true }),
   // Last failure, cleared by the next success; stored data stays visible meanwhile.
   error: text("error"),
+  // When `characterStock` was last read; null until the first read.
+  stockAt: timestamp("stock_at", { withTimezone: true }),
 });
 
 /**

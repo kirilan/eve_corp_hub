@@ -2,12 +2,24 @@ import "server-only";
 import { and, arrayContains, asc, eq, lt, max, or, isNull, sql } from "drizzle-orm";
 import { randomUUID } from "node:crypto";
 import { db } from "@/db";
-import { lockOwnedCharacter } from "@/lib/auth/accounts";
+import { lockOwnedCharacter, refreshCharacterAffiliations } from "@/lib/auth/accounts";
 import { deadlineSignal, OPERATION_TIMEOUT_MS } from "@/lib/eve/deadline";
-import { characterBlueprints, characters, industryJobs, walletEntries, walletSyncs, walletTransactions } from "@/db/schema";
+import {
+  characterBlueprints,
+  characters,
+  characterStock,
+  corpWalletAccess,
+  industryJobs,
+  walletEntries,
+  walletSyncs,
+  walletTransactions,
+} from "@/db/schema";
 import { characterAccessToken, ConsentMissingError } from "@/lib/auth/tokens";
 import { esi, esiPages } from "@/lib/eve/esi";
 import { FEATURE_SCOPES, hasFeature } from "@/lib/eve/sso";
+import { canReadCorpWallet } from "@/lib/permissions";
+import { type EsiAsset, type EsiOrder, stockCounts } from "@/lib/trade/stock";
+import { pruneCorpWallets, syncCorpWallet } from "./corp";
 import { expenseOf, sourceOf } from "./sources";
 
 // ESI caches the journal for an hour: syncing more often only re-reads the same pages.
@@ -17,6 +29,8 @@ const JOURNAL_DAYS = 30;
 // up to a few thousand. A trader busy enough to need more reads than this has a gap, not an error.
 const TRANSACTION_READS = 10;
 const TRANSACTION_PAGE = 1000;
+// A hoarder's assets run to many pages of 1000 items.
+const ASSET_PAGES = 200;
 
 export type JournalEntry = {
   id: number;
@@ -96,6 +110,36 @@ async function readIndustry(characterId: number, token: string, signal: AbortSig
   }
 }
 
+type StockRead = { counts: Map<number, number> } | { error: string };
+
+/** What a character owns of every item type, for capping unsold stock. A failure keeps the last count. */
+async function readStock(characterId: number, token: string, signal: AbortSignal): Promise<StockRead> {
+  try {
+    const [assets, orders] = await Promise.all([
+      esiPages<EsiAsset>(`/characters/${characterId}/assets`, { token, signal, maxPages: ASSET_PAGES }),
+      esi<EsiOrder[]>(`/characters/${characterId}/orders`, { token, signal }),
+    ]);
+    if (!Array.isArray(orders)) throw new Error("market orders are not a list");
+    return { counts: stockCounts(assets, orders) };
+  } catch (error) {
+    console.warn(`asset read failed for character ${characterId}`, error);
+    return { error: `Assets could not be read: ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+type RolesRead = { roles: string[] } | { error: string };
+
+/** The character's corporation roles, to know whether it reads the corporation's wallets. */
+async function readRoles(characterId: number, token: string, signal: AbortSignal): Promise<RolesRead> {
+  try {
+    const roles = await esi<{ roles?: string[] }>(`/characters/${characterId}/roles`, { token, signal });
+    return { roles: Array.isArray(roles?.roles) ? roles.roles : [] };
+  } catch (error) {
+    console.warn(`roles read failed for character ${characterId}`, error);
+    return { error: `Corporation roles could not be read: ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
 /** Whether the tracker keeps a journal line: ISK coming in from income, or going out on charges against it. */
 function kept(entry: JournalEntry): boolean {
   const amount = entry.amount ?? 0;
@@ -137,15 +181,16 @@ export function transactionRows(characterId: number, transactions: EsiTransactio
 }
 
 /**
- * A character's market transactions newer than `knownUpTo` (the newest already stored), walking back
+ * A wallet's market transactions newer than `knownUpTo` (the newest already stored), walking back
  * with `from_id` until it reaches stored ones or the end of ESI's 30 days. Some overlap is harmless.
+ * `path` is a character's or a corporation division's transactions.
  */
-async function readTransactions(characterId: number, token: string, knownUpTo: number | null, signal: AbortSignal): Promise<EsiTransaction[]> {
+export async function readTransactions(path: string, token: string, knownUpTo: number | null, signal: AbortSignal): Promise<EsiTransaction[]> {
   const out = new Map<number, EsiTransaction>();
   let fromId: number | null = null;
   for (let read = 0; read < TRANSACTION_READS; read++) {
     const query: string = fromId === null ? "" : `?from_id=${fromId}`;
-    const page = await esi<EsiTransaction[]>(`/characters/${characterId}/wallet/transactions${query}`, { token, signal });
+    const page = await esi<EsiTransaction[]>(`${path}${query}`, { token, signal });
     if (!Array.isArray(page)) throw new Error("wallet transactions are not a list");
     let added = 0;
     for (const t of page) {
@@ -180,29 +225,45 @@ export async function syncCharacterIncome(userId: string, characterId: number, p
       set: { attemptedAt: now, leaseId, leaseExpiresAt: new Date(now.getTime() + OPERATION_TIMEOUT_MS + 15_000) },
       setWhere: due(new Date(now.getTime() - SYNC_INTERVAL_MS)),
     }).returning();
-    return claimed ? { ownerHash: character.ownerHash, industry: hasFeature(character.scopes, "industry") } : null;
+    return claimed
+      ? {
+          ownerHash: character.ownerHash,
+          industry: hasFeature(character.scopes, "industry"),
+          assets: hasFeature(character.scopes, "assets"),
+          corpWallet: hasFeature(character.scopes, "corpWallet"),
+        }
+      : null;
   });
   if (!claim) return;
   const ownsLease = and(eq(walletSyncs.characterId, characterId), eq(walletSyncs.leaseId, leaseId));
   try {
     const token = await characterAccessToken(userId, characterId, "wallet", signal);
     signal.throwIfAborted();
+    // Roles are the current corporation's: read them against the corporation the character is in now.
+    let corporationId: number | null = null;
+    if (claim.corpWallet) {
+      await refreshCharacterAffiliations([characterId]);
+      const [row] = await db.select({ corporationId: characters.corporationId }).from(characters).where(eq(characters.id, characterId));
+      corporationId = row?.corporationId ?? null;
+    }
     const [{ newest }] = await db
       .select({ newest: max(walletTransactions.transactionId) })
       .from(walletTransactions)
       .where(eq(walletTransactions.characterId, characterId));
-    const [journal, transactions, industry] = await Promise.all([
+    const [journal, transactions, industry, stock, roles] = await Promise.all([
       esiPages<JournalEntry>(`/characters/${characterId}/wallet/journal`, { token, signal }),
-      readTransactions(characterId, token, newest ?? null, signal),
+      readTransactions(`/characters/${characterId}/wallet/transactions`, token, newest ?? null, signal),
       claim.industry ? readIndustry(characterId, token, signal) : null,
+      claim.assets ? readStock(characterId, token, signal) : null,
+      claim.corpWallet && corporationId !== null ? readRoles(characterId, token, signal) : null,
     ]);
     const rows = walletRows(characterId, journal);
     const trades = transactionRows(characterId, transactions);
-    await db.transaction(async (tx) => {
+    const corpAccess = await db.transaction(async (tx) => {
       const character = await lockOwnedCharacter(tx, userId, characterId);
-      if (!character || character.ownerHash !== claim.ownerHash || !hasFeature(character.scopes, "wallet")) return;
+      if (!character || character.ownerHash !== claim.ownerHash || !hasFeature(character.scopes, "wallet")) return null;
       const [lease] = await tx.select().from(walletSyncs).where(ownsLease);
-      if (!lease || !lease.leaseExpiresAt || lease.leaseExpiresAt <= new Date()) return;
+      if (!lease || !lease.leaseExpiresAt || lease.leaseExpiresAt <= new Date()) return null;
       signal.throwIfAborted();
       for (let i = 0; i < rows.length; i += 1000) {
         signal.throwIfAborted();
@@ -266,12 +327,56 @@ export async function syncCharacterIncome(userId: string, characterId: number, p
             });
         }
       }
+      let stockAt: Date | undefined;
+      if (stock && "counts" in stock && hasFeature(character.scopes, "assets")) {
+        // Only types the profile bought or built: the rest of the hangar is none of the tracker's business.
+        const tracked = new Set(
+          (
+            await tx
+              .selectDistinct({ typeId: walletTransactions.typeId })
+              .from(walletTransactions)
+              .innerJoin(characters, eq(characters.id, walletTransactions.characterId))
+              .where(and(eq(characters.userId, userId), eq(walletTransactions.isBuy, true)))
+          )
+            .map((row) => row.typeId)
+            .concat(
+              (
+                await tx
+                  .selectDistinct({ typeId: industryJobs.productTypeId })
+                  .from(industryJobs)
+                  .innerJoin(characters, eq(characters.id, industryJobs.characterId))
+                  .where(eq(characters.userId, userId))
+              ).flatMap((row) => (row.typeId === null ? [] : [row.typeId])),
+            ),
+        );
+        const held = [...stock.counts]
+          .filter(([typeId]) => tracked.has(typeId))
+          .map(([typeId, quantity]) => ({ characterId, typeId, quantity }));
+        await tx.delete(characterStock).where(eq(characterStock.characterId, characterId));
+        for (let i = 0; i < held.length; i += 1000) await tx.insert(characterStock).values(held.slice(i, i + 1000));
+        stockAt = now;
+      }
+      let corpAccess: { corporationId: number; allowed: boolean } | null = null;
+      if (roles && "roles" in roles && corporationId !== null && hasFeature(character.scopes, "corpWallet") && character.corporationId === corporationId) {
+        corpAccess = { corporationId, allowed: canReadCorpWallet(corporationId, roles.roles) };
+        await tx
+          .insert(corpWalletAccess)
+          .values({ characterId, ...corpAccess, checkedAt: now })
+          .onConflictDoUpdate({ target: corpWalletAccess.characterId, set: { ...corpAccess, checkedAt: now } });
+      }
+      const errors = [industry, stock, roles].flatMap((read) => (read && "error" in read ? [read.error] : []));
       const historyFrom = new Date(now.getTime() - JOURNAL_DAYS * 24 * 60 * 60 * 1000);
       await tx.update(walletSyncs).set({
         historyFrom: sql`coalesce(${walletSyncs.historyFrom}, ${historyFrom})`,
-        syncedAt: now, error: industry && "error" in industry ? industry.error : null, leaseId: null, leaseExpiresAt: null,
+        syncedAt: now, error: errors.length > 0 ? errors.join(" ") : null, leaseId: null, leaseExpiresAt: null,
+        ...(stockAt && { stockAt }),
       }).where(ownsLease);
+      return corpAccess;
     });
+    // The corporation's wallets are synced on their own claim: several characters, on several
+    // profiles, may read the same corporation, and one read an hour serves them all.
+    if (corpAccess?.allowed) await syncCorpWallet(userId, characterId, corpAccess.corporationId, token, signal);
+    else if (corpAccess) await pruneCorpWallets();
   } catch (error) {
     const message = error instanceof ConsentMissingError
       ? "Wallet access was revoked in EVE; grant it again to keep tracking"
@@ -317,6 +422,8 @@ export async function syncStaleIncome(userId: string): Promise<void> {
 export async function syncAllIncome(budgetMs: number, concurrency = 4): Promise<{ synced: number; remaining: number }> {
   const deadline = Date.now() + budgetMs;
   const signal = deadlineSignal(Math.max(1, budgetMs));
+  // Corporation wallets nobody can read any more are not kept.
+  await pruneCorpWallets();
   const queue = await db
     .select({ id: characters.id, userId: characters.userId })
     .from(characters)
@@ -344,6 +451,7 @@ export async function deleteIncomeHistory(userId: string, characterId: number): 
     await tx.delete(walletTransactions).where(eq(walletTransactions.characterId, characterId));
     await tx.delete(industryJobs).where(eq(industryJobs.characterId, characterId));
     await tx.delete(characterBlueprints).where(eq(characterBlueprints.characterId, characterId));
+    await tx.delete(characterStock).where(eq(characterStock.characterId, characterId));
     await tx.delete(walletSyncs).where(eq(walletSyncs.characterId, characterId));
   });
 }

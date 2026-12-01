@@ -1,7 +1,7 @@
 import "server-only";
 import { and, asc, desc, eq, gt, gte, inArray, isNotNull, lt, sql, sum } from "drizzle-orm";
 import { db } from "@/db";
-import { characters, walletEntries, walletSyncs } from "@/db/schema";
+import { characters, corpWalletEntries, walletEntries, walletSyncs } from "@/db/schema";
 import { hasFeature } from "@/lib/eve/sso";
 import { CORPORATION_TAX, type Expense, EXPENSES, expenseOf, refTypesOf, SOURCES, sourceOf, type Source } from "./sources";
 
@@ -20,8 +20,10 @@ export type Stack = "character" | "source";
 export type Filters = {
   range: Range;
   grouping: Grouping;
-  // Empty means every character.
+  // Characters and corporation wallets, by id; empty means every one.
   characterIds: number[];
+  // Corporation wallets the profile can read are counted; off leaves them all out.
+  corp: boolean;
   // Empty means every source.
   sources: Source[];
   stack: Stack;
@@ -67,6 +69,7 @@ export function parseFilters(params: Params): Filters {
     range,
     grouping,
     characterIds,
+    corp: one(params.corp) !== "0",
     sources: sources.length === SOURCES.length ? [] : sources,
     stack,
     expenses,
@@ -256,8 +259,8 @@ export function buildReport(rows: DayRow[], from: string, to: string, grouping: 
   };
 }
 
-/** The first day in range: `n` days back including today, or the profile's oldest entry for "all". */
-async function rangeStart(userId: string, range: Range, today: string): Promise<string> {
+/** The first day in range: `n` days back including today, or the oldest entry of the profile and the corporation wallets shown for "all". */
+async function rangeStart(userId: string, range: Range, today: string, corporationIds: number[]): Promise<string> {
   const days = RANGES[range];
   if (days !== null) return addDays(today, -(days - 1));
   const [oldest] = await db
@@ -265,7 +268,14 @@ async function rangeStart(userId: string, range: Range, today: string): Promise<
     .from(walletEntries)
     .innerJoin(characters, eq(characters.id, walletEntries.characterId))
     .where(eq(characters.userId, userId));
-  return oldest?.date ? utcDay(oldest.date) : today;
+  const [corp] = corporationIds.length > 0
+    ? await db
+        .select({ date: sql<Date | null>`min(${corpWalletEntries.date})`.mapWith(corpWalletEntries.date) })
+        .from(corpWalletEntries)
+        .where(inArray(corpWalletEntries.corporationId, corporationIds))
+    : [];
+  const dates = [oldest?.date, corp?.date].filter((d): d is Date => d instanceof Date);
+  return dates.length > 0 ? utcDay(new Date(Math.min(...dates.map((d) => d.getTime())))) : today;
 }
 
 function entryFilters(userId: string, filters: Filters, from: string) {
@@ -277,9 +287,15 @@ function entryFilters(userId: string, filters: Filters, from: string) {
   );
 }
 
-export async function incomeReport(userId: string, filters: Filters, now = new Date()): Promise<Report> {
+/**
+ * The income report for the profile's characters and, as owners of their own, the corporation
+ * wallets in `corporationIds`: the caller passes only wallets the profile may read
+ * (`readableCorpWallets`) and the filters leave in. A corporation's lines carry its id where a
+ * character's carry the character's.
+ */
+export async function incomeReport(userId: string, filters: Filters, now = new Date(), corporationIds: number[] = []): Promise<Report> {
   const to = utcDay(now);
-  const from = await rangeStart(userId, filters.range, to);
+  const from = await rangeStart(userId, filters.range, to, corporationIds);
   const day = sql<string>`to_char(${walletEntries.date} AT TIME ZONE 'UTC', 'YYYY-MM-DD')`;
   const rows = await db
     .select({
@@ -294,6 +310,29 @@ export async function incomeReport(userId: string, filters: Filters, now = new D
     .innerJoin(characters, eq(characters.id, walletEntries.characterId))
     .where(entryFilters(userId, filters, from))
     .groupBy(day, walletEntries.characterId, walletEntries.refType);
+  if (corporationIds.length > 0) {
+    const corpDay = sql<string>`to_char(${corpWalletEntries.date} AT TIME ZONE 'UTC', 'YYYY-MM-DD')`;
+    rows.push(
+      ...(await db
+        .select({
+          day: corpDay,
+          characterId: corpWalletEntries.corporationId,
+          refType: corpWalletEntries.refType,
+          amount: sum(corpWalletEntries.amount).mapWith(Number),
+          tax: sum(corpWalletEntries.tax).mapWith(Number),
+          hours: sql<number>`count(DISTINCT date_trunc('hour', ${corpWalletEntries.date} AT TIME ZONE 'UTC'))`.mapWith(Number),
+        })
+        .from(corpWalletEntries)
+        .where(
+          and(
+            inArray(corpWalletEntries.corporationId, corporationIds),
+            gte(corpWalletEntries.date, new Date(`${from}T00:00:00Z`)),
+            inArray(corpWalletEntries.refType, refTypesOf(filters.sources.length > 0 ? filters.sources : SOURCES)),
+          ),
+        )
+        .groupBy(corpDay, corpWalletEntries.corporationId, corpWalletEntries.refType)),
+    );
+  }
   return buildReport(rows, from, to, filters.grouping, filters.expenses);
 }
 

@@ -20,13 +20,16 @@ profile can see follows its **main character's corporation**.
 - **Personal income**: charts what your characters earn (bounties, ESS, missions, market and
   contract sales, rewards) with the taxes and fees on it, across all your characters. Click a
   column to see where it came from. Trade performance shows which items you traded at a profit
-  or a loss, from what you paid for them, and what you bought and have not sold yet; open market
+  or a loss, from what you paid for them, and what you bought and have not sold yet (checked
+  against what your characters still own, so what was used, fitted or lost drops out); open market
   orders show whether each is still the lowest sell or highest buy, with *Sync now* to read them
   and their order books again on demand. Every table on the page sorts by any column, searches
   across all of them, and lets you hide columns or drag them into another order (remembered in
   your browser, per table); a click on a cell copies it, prices as plain numbers to paste in game.
   Only you see it, except that characters that share orders with their corp flag when a corp
-  member is the one ahead.
+  member is the one ahead. Corporation wallets your characters can read in game (Accountant,
+  Junior Accountant or Director) join in as wallets of their own, with a *Corp wallets* filter
+  to leave them out.
 - **Reprocess or sell**: paste a list of items to see what they bring in Jita or 4-HWWF, sold as
   they are or reprocessed with and without your skills, after taxes and fees, which way pays
   more for each, and roughly how long it takes to sell.
@@ -60,6 +63,17 @@ profile can see follows its **main character's corporation**.
    - *Allow industry tracking*: read that character's industry jobs and blueprints, so trade
      performance costs what it builds from the materials that went into it. Works with the income
      tracker.
+   - *Allow asset reading*: count what that character still owns (hangars, containers, cargo and
+     open sell orders, not fitted modules) at each wallet update, so stock bought and not sold
+     drops what was used, fitted, reprocessed, contracted or lost. Only the number of units of
+     items the profile bought or built is kept, never where they are. Includes reading open orders.
+     Works with the income tracker.
+   - *Allow corp wallet*: read the wallet divisions of that character's corporation, when its
+     roles allow that in game (Accountant, Junior Accountant or Director), into *Personal income*.
+     The corporation is a wallet of its own there: its income, charges and market trades, its
+     trades matched against its own purchases only. Shown to a profile only while one of its
+     characters is in that corporation with such a role; read at most hourly per corporation, and
+     deleted once no Drydock user's character can read it. Works with the income tracker.
 
    *Allow all* asks for every one of these in a single EVE login, and *Add a character with all
    access* links a new character with all of them at once. Otherwise allow only what you use.
@@ -82,7 +96,10 @@ profile can see follows its **main character's corporation**.
    turn on *Taxes & fees* to see what was charged and what you kept. Click a column for its
    breakdown by source, character and system. Under *Trade performance*, click a column of trade
    profit to list what sold that day, week or month, by category or by item; mark things you
-   bought to use (a ship, its fit) *Not for trade* so they stop waiting as unsold stock.
+   bought to use (a ship, its fit) *Not for trade* so they stay out of trade performance. With
+   *Allow asset reading*, stock the characters no longer own leaves the unsold list (oldest
+   first) and shows under *Used or gone*. Corporation wallets' own stock is not listed:
+   corporation hangars and jobs are not read.
    *Open market orders* lists every order of the characters that allow order tracking, filterable
    by character, side and status, with a suggested price for the outbid and undercut ones, and a
    floor (sell) or ceiling (buy): Jita buy, or for meta 0 items what reprocessing pays if that is more.
@@ -119,7 +136,10 @@ profile can see follows its **main character's corporation**.
   asks for `esi-markets.structure_markets.v1`; *Allow skills & standings* asks for
   `esi-skills.read_skills.v1` and `esi-characters.read_standings.v1`; *Allow order tracking* asks
   for `esi-markets.read_character_orders.v1`; *Allow industry tracking* asks for
-  `esi-industry.read_character_jobs.v1` and `esi-characters.read_blueprints.v1`. A character holds one
+  `esi-industry.read_character_jobs.v1` and `esi-characters.read_blueprints.v1`; *Allow asset
+  reading* asks for `esi-assets.read_assets.v1` and `esi-markets.read_character_orders.v1`; *Allow
+  corp wallet* asks for `esi-wallet.read_corporation_wallets.v1` and
+  `esi-characters.read_corporation_roles.v1`. A character holds one
   refresh token and each grant replaces it, so a grant re-requests the features the character
   already allows (`featuresWith` in `src/lib/eve/sso.ts`). *Revoke access* drops all of them at
   once; to keep only one, revoke and grant that one again. Refresh tokens are stored AES-256-GCM
