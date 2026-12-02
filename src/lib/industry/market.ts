@@ -37,7 +37,9 @@ export type HubPrices = {
   books: Map<number, Book>;
   // Oldest price used; null when there were none.
   asOf: Date | null;
-  // Soonest that EVE has a newer book than one used here (its cache expiry); null when there were none.
+  // When EVE has rebuilt every book used here (the latest cache expiry among them), so that a read then
+  // finds them all new. Each item's book has its own 5-minute cycle, so the soonest is always moments
+  // away and says little. Null when there were none.
   nextUpdate: Date | null;
   // False when the hub's market could not be read at all (no prices, not just no orders).
   available: boolean;
@@ -69,6 +71,10 @@ async function inBatches<T, R>(values: T[], size: number, run: (value: T) => Pro
 
 function oldest(dates: Date[]): Date | null {
   return dates.length === 0 ? null : new Date(Math.min(...dates.map((date) => date.getTime())));
+}
+
+function latest(dates: Date[]): Date | null {
+  return dates.length === 0 ? null : new Date(Math.max(...dates.map((date) => date.getTime())));
 }
 
 /** ESI's expiry for a read made at `readAt`, kept only when it is still ahead (an edge cache can send one already past). */
@@ -177,7 +183,7 @@ async function regionPrices(location: MarketLocation, typeIds: number[], signal:
   return {
     books: new Map(rows.map((row) => [row.typeId, { buy: row.buy, sell: row.sell }])),
     asOf: oldest(rows.map((row) => row.fetchedAt)),
-    nextUpdate: oldest(rows.map(rebuiltBy)),
+    nextUpdate: latest(rows.map(rebuiltBy)),
     available: rows.length > 0 || typeIds.length === 0,
     warnings,
   };

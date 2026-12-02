@@ -616,6 +616,18 @@ describe("hubPrices at Jita", () => {
     expect(esiPages).toHaveBeenCalledTimes(2);
   });
 
+  it("reports the next update as when every book is rebuilt, not the soonest", async () => {
+    const userId = await profile(1, []);
+    esiPages.mockResolvedValue([order(34, 4, 100, true)]);
+    const soon = new Date(Date.now() + 10_000);
+    const later = new Date(Date.now() + 250_000);
+    pageExpiry.at = soon;
+    await hubPrices("jita", [34], userId);
+    pageExpiry.at = later;
+    const prices = await hubPrices("jita", [34, 35], userId);
+    expect(prices.nextUpdate).toEqual(later);
+  });
+
   it("guesses the next update from the read time when EVE sent no usable expiry", async () => {
     const userId = await profile(1, []);
     esiPages.mockResolvedValue([order(34, 4, 100, true)]);

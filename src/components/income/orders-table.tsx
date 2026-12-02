@@ -161,16 +161,19 @@ function Toggle({ active, onClick, children }: { active: boolean; onClick: () =>
 // Past EVE's next update before Sync now comes back: its cache expiry is to the second, and the clocks are not quite one.
 const SYNC_GRACE_MS = 5_000;
 
-const soonest = (dates: (string | null)[]) => dates.filter((d): d is string => d !== null).sort()[0];
+const known = (dates: (string | null)[]) => dates.filter((d): d is string => d !== null).sort();
+const soonest = (dates: (string | null)[]) => known(dates)[0];
+const latest = (dates: (string | null)[]) => known(dates).at(-1);
 // Hours and minutes (EVE time), rounded up so the time shown is never before the moment it names.
 const clockUp = (ms: number) => eveTime(new Date(Math.ceil(ms / 60_000) * 60_000)).replace(/^\S+ /, "");
 
 /**
  * Open orders with a Sync now button: the server renders the first report, and syncing swaps in a new
  * one (orders read from EVE again, books re-read once EVE has rebuilt them) without rendering the page.
- * The button waits for EVE's next build of either a character's order list (every 20 minutes) or a
- * market book used here (every 5), both from EVE's own cache expiry: syncing before then only reads the
- * same snapshots again. The line beside it says which is next and when, then that it is out.
+ * The button waits until EVE has built either a character's order list again (every 20 minutes) or
+ * every market book used here (each on its own 5-minute cycle), both from EVE's own cache expiry. Waiting
+ * for just the soonest book would bring the button back within seconds, to refresh one book of many.
+ * The line beside it says which is next and when, then that it is out.
  */
 export function OrdersPanel({
   initial,
@@ -211,10 +214,10 @@ export function OrdersPanel({
     .filter((d): d is string => d !== null)
     .sort()[0];
   const nextOrdersAt = soonest(allowed.map((c) => c.ordersNextRefresh));
-  const nextBooksAt = soonest(report.orders.map((o) => o.bookNextUpdate));
+  const nextBooksAt = latest(report.orders.map((o) => o.bookNextUpdate));
   const nextBooks = nextBooksAt ? new Date(nextBooksAt).getTime() : null;
   const nextOrders = nextOrdersAt ? new Date(nextOrdersAt).getTime() : null;
-  // Whichever EVE rebuilds first: a market book for competitors' prices, or an order list for your own.
+  // Whichever comes first: all the market books rebuilt (competitors' prices), or an order list (your own).
   const nextData =
     nextBooks !== null && (nextOrders === null || nextBooks < nextOrders)
       ? { at: nextBooks, what: "market books" }
@@ -280,8 +283,8 @@ export function OrdersPanel({
         {nextData && !pending && (
           <span id={statusId} className={`text-xs ${waiting ? "text-muted" : "font-medium text-accent"}`} aria-live="polite">
             {waiting
-              ? `· Sync again at ${clockUp(nextData.at + SYNC_GRACE_MS)} EVE, when EVE rebuilds the ${nextData.what}`
-              : `· EVE has ${nextData.what === "order list" ? "a new order list" : "new market books"}: sync to load ${nextData.what === "order list" ? "it" : "them"}`}
+              ? `· Sync again at ${clockUp(nextData.at + SYNC_GRACE_MS)} EVE, when EVE has rebuilt ${nextData.what === "order list" ? "an order list" : "every market book here"}`
+              : `· EVE has ${nextData.what === "order list" ? "a new order list" : "rebuilt the market books"}: sync to load ${nextData.what === "order list" ? "it" : "them"}`}
           </span>
         )}
         {error && <span className="text-xs text-red-300">{error}</span>}

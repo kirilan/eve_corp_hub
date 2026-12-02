@@ -68,7 +68,7 @@ export type OrderRow = Omit<Standing, "status"> & {
   status: Status | "unknown";
   note: string | null;
   bookAsOf: string | null;
-  // Soonest EVE rebuilds the book this order was checked against (ISO); null when there was none.
+  // When EVE has rebuilt every book read at this order's location (ISO); null when there were none.
   bookNextUpdate: string | null;
   // Corp members' orders ahead of this one; null when none are, or this character does not share.
   corp: CorpAhead | null;
