@@ -27,7 +27,8 @@ import { type CorpAhead, corpAhead, competitors, type OwnAhead, ownAhead, type S
 const BOOK_MAX_AGE_MS = 5 * 60 * 1000;
 // A structure's market is read whole (tens of thousands of orders): not more often than the calculator does.
 const STRUCTURE_MAX_AGE_MS = 15 * 60 * 1000;
-// On demand (Sync now): ESI's own caches (5 minutes for both) make anything fresher the same data again.
+// On demand (Sync now) a book is read again once EVE's expiry for it has passed; these cover books
+// cached before expiries were kept. ESI's own caches (5 minutes for both) make anything fresher the same data again.
 const FRESH_BOOK_MAX_AGE_MS = 60 * 1000;
 const FRESH_STRUCTURE_MAX_AGE_MS = 5 * 60 * 1000;
 // Player structures have ids above every NPC station's.
@@ -67,6 +68,8 @@ export type OrderRow = Omit<Standing, "status"> & {
   status: Status | "unknown";
   note: string | null;
   bookAsOf: string | null;
+  // Soonest EVE rebuilds the book this order was checked against (ISO); null when there was none.
+  bookNextUpdate: string | null;
   // Corp members' orders ahead of this one; null when none are, or this character does not share.
   corp: CorpAhead | null;
   // The profile's other orders (any of its characters) priced ahead of this one; null when none are.
@@ -153,8 +156,9 @@ function expiry(order: EsiCharacterOrder): string {
 }
 
 /**
- * `fresh` (the Sync now button) re-reads order books older than a minute, and structure markets older
- * than five, instead of the usual five and fifteen.
+ * `fresh` (the Sync now button) re-reads order books once EVE has rebuilt them (or, for books cached
+ * without an expiry, when older than a minute, five for structure markets) instead of the usual five
+ * and fifteen minutes.
  */
 export async function openOrders(userId: string, options: { fresh?: boolean; signal?: AbortSignal } = {}): Promise<OrdersReport> {
   const signal = deadlineSignal(OPERATION_TIMEOUT_MS, options.signal);
@@ -290,7 +294,7 @@ export async function openOrders(userId: string, options: { fresh?: boolean; sig
       // trip over each other's lease). At a station, materials are read per type, and a floor does
       // not need them as fresh as the books orders are checked against.
       const [prices, materials] = await Promise.all([
-        locationPrices(location, structure ? [...itemIds, ...materialIds] : itemIds, userId, { signal, maxAgeMs }).catch((error: unknown) => {
+        locationPrices(location, structure ? [...itemIds, ...materialIds] : itemIds, userId, { signal, maxAgeMs, untilExpiry: options.fresh }).catch((error: unknown) => {
           console.warn(`order book read failed at ${locationId}`, error);
           warnings.push(`Could not read the market at ${location.label}.`);
           return null;
@@ -391,6 +395,7 @@ export async function openOrders(userId: string, options: { fresh?: boolean; sig
       expires: expiry(order),
       range: order.range,
       bookAsOf: prices?.asOf?.toISOString() ?? null,
+      bookNextUpdate: prices?.nextUpdate?.toISOString() ?? null,
     };
     // Every open order of the profile on the same side at this station is a sibling, not competition.
     const siblings = orders

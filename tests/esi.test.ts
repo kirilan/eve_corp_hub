@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { esi, esiPages } from "@/lib/eve/esi";
+import { esi, esiPages, esiPagesCached } from "@/lib/eve/esi";
 import { refreshAccessToken } from "@/lib/eve/sso";
 import { OPERATION_TIMEOUT_MS, REQUEST_TIMEOUT_MS } from "@/lib/eve/deadline";
 
@@ -33,6 +33,22 @@ it("supports an explicit larger cap and rejects changes in page count", async ()
   expect(await esiPages("/market", { maxPages: 200 })).toHaveLength(51);
   vi.stubGlobal("fetch", vi.fn(async (url: string) => response(1, new URL(url).searchParams.get("page") === "1" ? 3 : 2)));
   await expect(esiPages("/market")).rejects.toThrow(/pagination changed/);
+});
+
+it("reports the soonest Expires across the pages, or none when no page sends one", async () => {
+  const expiresOf: Record<string, string> = { "1": "Wed, 02 Dec 2026 07:30:00 GMT", "2": "Wed, 02 Dec 2026 07:29:00 GMT" };
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (url: string) => {
+      const page = new URL(url).searchParams.get("page")!;
+      return new Response(JSON.stringify([{ page: Number(page) }]), { headers: { "X-Pages": "3", ...(expiresOf[page] ? { Expires: expiresOf[page] } : {}) } });
+    }),
+  );
+  const read = await esiPagesCached("/market");
+  expect(read.data).toHaveLength(3);
+  expect(read.expires).toEqual(new Date("2026-12-02T07:29:00Z"));
+  vi.stubGlobal("fetch", vi.fn(async () => response(1)));
+  expect((await esiPagesCached("/market")).expires).toBeNull();
 });
 
 function hangingFetch() {

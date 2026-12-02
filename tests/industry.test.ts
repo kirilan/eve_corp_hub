@@ -11,7 +11,7 @@ import type { TypeInfo } from "@/lib/fittings/eft";
 import { AppraisalError, appraiseItems, MAX_INPUT_LINES } from "@/lib/industry/appraisal";
 import { historyRollover, salesPace } from "@/lib/industry/history";
 import { HUBS } from "@/lib/industry/hubs";
-import { booksFrom, type EsiOrder, hubPrices, PRICE_MAX_AGE_MS, structureMarketStatus } from "@/lib/industry/market";
+import { booksFrom, type EsiOrder, hubPrices, locationPrices, PRICE_MAX_AGE_MS, structureMarketStatus } from "@/lib/industry/market";
 import { characterRates } from "@/lib/industry/character";
 import { aboveMeta0, ORE_SKILL_NAMES, reprocessing } from "@/lib/industry/materials";
 import { columnPiles, type EsiHistoryDay, formatDays, paceFrom, saleTime, sellShare, timeSummaries } from "@/lib/industry/pace";
@@ -52,9 +52,12 @@ vi.mock("@/lib/auth/tokens", async (importOriginal) => ({
 }));
 const esiPages = vi.hoisted(() => vi.fn<(path: string, init?: { token?: string; maxPages?: number }) => Promise<unknown[]>>());
 const esi = vi.hoisted(() => vi.fn<(path: string, init?: { token?: string }) => Promise<unknown>>());
+// The `Expires` that paged market reads report; set per test.
+const pageExpiry = vi.hoisted(() => ({ at: null as Date | null }));
 vi.mock("@/lib/eve/esi", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@/lib/eve/esi")>()),
   esiPages,
+  esiPagesCached: async (path: string, init?: { token?: string; maxPages?: number }) => ({ data: await esiPages(path, init), expires: pageExpiry.at }),
   esi,
   affiliations: vi.fn(async () => []),
 }));
@@ -103,6 +106,7 @@ const order = (typeId: number, price: number, volume: number, buy: boolean, loca
 beforeEach(async () => {
   await db.execute(sql`TRUNCATE users, characters, market_prices, market_snapshots, market_history CASCADE`);
   esiPages.mockReset();
+  pageExpiry.at = null;
   esi.mockReset();
   characterAccessToken.mockReset();
   characterAccessToken.mockResolvedValue("token");
@@ -593,6 +597,36 @@ describe("hubPrices at Jita", () => {
     expect(esiPages).toHaveBeenCalledTimes(3);
   });
 
+  it("keeps EVE's expiry, reports it as the next update, and on a sync re-reads exactly once it has passed", async () => {
+    const userId = await profile(1, []);
+    esiPages.mockResolvedValue([order(34, 4, 100, true)]);
+    const expires = new Date(Date.now() + 90_000);
+    pageExpiry.at = expires;
+    const jita = { locationId: JITA, regionId: HUBS.jita.regionId, label: "Jita", structure: false };
+    const first = await locationPrices(jita, [34], userId);
+    expect(first.nextUpdate).toEqual(expires);
+
+    // Not yet rebuilt: a sync, however short its max age, reads nothing.
+    await locationPrices(jita, [34], userId, { maxAgeMs: 0, untilExpiry: true });
+    expect(esiPages).toHaveBeenCalledTimes(1);
+
+    // Rebuilt: a sync reads it again, though it is younger than a usual max age.
+    await db.execute(sql`UPDATE market_prices SET expires_at = ${new Date(Date.now() - 1000)}`);
+    await locationPrices(jita, [34], userId, { maxAgeMs: 60_000, untilExpiry: true });
+    expect(esiPages).toHaveBeenCalledTimes(2);
+  });
+
+  it("guesses the next update from the read time when EVE sent no usable expiry", async () => {
+    const userId = await profile(1, []);
+    esiPages.mockResolvedValue([order(34, 4, 100, true)]);
+    // Already past when it arrived (a stale edge cache): not kept.
+    pageExpiry.at = new Date(Date.now() - 1000);
+    const prices = await hubPrices("jita", [34], userId);
+    const [row] = await db.select().from(marketPrices);
+    expect(row.expiresAt).toBeNull();
+    expect(prices.nextUpdate!.getTime()).toBe(row.fetchedAt.getTime() + 5 * 60 * 1000);
+  });
+
   it("caches a type with no orders as an empty book, and keeps older prices when ESI fails", async () => {
     const userId = await profile(1, []);
     esiPages.mockResolvedValueOnce([]);
@@ -636,6 +670,17 @@ describe("hubPrices at 4-HWWF", () => {
 
     await hubPrices("4-hwwf", [34], reader);
     expect(esiPages).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the structure read's expiry on its snapshot and reports it as the next update", async () => {
+    const reader = await profile(1);
+    esiPages.mockResolvedValue([order(34, 6, 500, true, HWWF)]);
+    const expires = new Date(Date.now() + 120_000);
+    pageExpiry.at = expires;
+    const prices = await hubPrices("4-hwwf", [34], reader);
+    expect(prices.nextUpdate).toEqual(expires);
+    const [snapshot] = await db.select().from(marketSnapshots);
+    expect(snapshot.expiresAt).toEqual(expires);
   });
 
   it("tries the next reader when one cannot dock there, and remembers who worked", async () => {

@@ -23,8 +23,8 @@ export async function setNotForTrade(typeId: number, excluded: boolean) {
 }
 
 /**
- * Sync now on open orders: reads every character's orders from EVE again and re-reads order books
- * older than a minute, returning the new report for the table to swap in (no full page render).
+ * Sync now on open orders: reads every character's orders from EVE again and re-reads the order books
+ * EVE has rebuilt since they were read, returning the new report for the table to swap in (no full page render).
  */
 export async function syncOpenOrders(): Promise<OrdersReport> {
   const userId = await currentUserId();

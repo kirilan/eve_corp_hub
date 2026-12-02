@@ -80,6 +80,17 @@ const PAGE_CONCURRENCY = 8;
  * says how many there are; the rest are fetched in parallel.
  */
 export async function esiPages<T>(path: string, init: { token?: string; maxPages?: number; signal?: AbortSignal } = {}): Promise<T[]> {
+  return (await esiPagesCached<T>(path, init)).data;
+}
+
+/**
+ * Like `esiPages`, plus when EVE builds the data again: the soonest `Expires` across the pages, since
+ * past it at least part of the result is new. Null when no page sent one.
+ */
+export async function esiPagesCached<T>(
+  path: string,
+  init: { token?: string; maxPages?: number; signal?: AbortSignal } = {},
+): Promise<{ data: T[]; expires: Date | null }> {
   const signal = deadlineSignal(OPERATION_TIMEOUT_MS, init.signal);
   const maxPages = init.maxPages ?? MAX_PAGES;
   if (!Number.isSafeInteger(maxPages) || maxPages < 1) throw new Error("Invalid ESI page limit");
@@ -91,18 +102,20 @@ export async function esiPages<T>(path: string, init: { token?: string; maxPages
     if (!Number.isSafeInteger(pages) || pages < 1 || pages > maxPages) {
       throw new EsiError(`ESI returned an incomplete result: ${pages} pages exceeds or violates the ${maxPages}-page limit.`, 502);
     }
-    return { pages, rows: (await response.json().catch(rethrowRequestError)) as T[] };
+    const expires = headerDate(response.headers.get("Expires"));
+    return { pages, expires, rows: (await response.json().catch(rethrowRequestError)) as T[] };
   };
   const first = await page(1);
   const last = first.pages;
-  const out = [first.rows];
+  const out = [first];
   for (let start = 2; start <= last; start += PAGE_CONCURRENCY) {
     const batch = Array.from({ length: Math.min(PAGE_CONCURRENCY, last - start + 1) }, (_, i) => page(start + i));
     const pages = await Promise.all(batch);
     if (pages.some((p) => p.pages !== last)) throw new EsiError("ESI pagination changed during the read; try again.", 502);
-    out.push(...pages.map((p) => p.rows));
+    out.push(...pages);
   }
-  return out.flat();
+  const expiries = out.map((p) => p.expires?.getTime()).filter((t) => t !== undefined);
+  return { data: out.flatMap((p) => p.rows), expires: expiries.length > 0 ? new Date(Math.min(...expiries)) : null };
 }
 
 export type Affiliation = { character_id: number; corporation_id: number; alliance_id?: number; faction_id?: number };

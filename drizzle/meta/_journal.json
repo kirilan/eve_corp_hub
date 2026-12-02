@@ -134,6 +134,13 @@
       "when": 1796128187165,
       "tag": "0018_stock_and_corp_wallets",
       "breakpoints": true
+    },
+    {
+      "idx": 19,
+      "version": "7",
+      "when": 1796197416206,
+      "tag": "0019_market_expiry",
+      "breakpoints": true
     }
   ]
 }

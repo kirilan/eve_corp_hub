@@ -4,7 +4,7 @@ import { and, arrayContains, asc, eq, inArray, lt, sql } from "drizzle-orm";
 import { db } from "@/db";
 import { characters, marketPrices, marketSnapshots, type PriceLevel } from "@/db/schema";
 import { characterAccessToken, ConsentMissingError } from "@/lib/auth/tokens";
-import { EsiError, esiPages } from "@/lib/eve/esi";
+import { EsiError, esiPagesCached } from "@/lib/eve/esi";
 import { FEATURE_SCOPES } from "@/lib/eve/sso";
 import { HUBS, type Hub } from "./hubs";
 import type { Book } from "./reprocess";
@@ -27,6 +27,9 @@ const MAX_FAILURES = 5;
 // 1000 orders a page; a busy structure market runs to tens of thousands.
 const STRUCTURE_MAX_PAGES = 200;
 const READER_TRIES = 3;
+// How long ESI caches an order book (regional feed and structure markets alike), for a book read
+// before its expiry was kept, or one whose response did not say.
+const BOOK_CACHE_MS = 5 * 60 * 1000;
 
 export type EsiOrder = { type_id: number; location_id: number; is_buy_order: boolean; price: number; volume_remain: number };
 
@@ -34,6 +37,8 @@ export type HubPrices = {
   books: Map<number, Book>;
   // Oldest price used; null when there were none.
   asOf: Date | null;
+  // Soonest that EVE has a newer book than one used here (its cache expiry); null when there were none.
+  nextUpdate: Date | null;
   // False when the hub's market could not be read at all (no prices, not just no orders).
   available: boolean;
   warnings: string[];
@@ -66,6 +71,27 @@ function oldest(dates: Date[]): Date | null {
   return dates.length === 0 ? null : new Date(Math.min(...dates.map((date) => date.getTime())));
 }
 
+/** ESI's expiry for a read made at `readAt`, kept only when it is still ahead (an edge cache can send one already past). */
+function expiryAfter(expires: Date | null, readAt: Date): Date | null {
+  return expires && expires.getTime() > readAt.getTime() ? expires : null;
+}
+
+/** When EVE builds a cached book again: its recorded expiry, or else ESI's cache time after the read. */
+function rebuiltBy(cached: { fetchedAt: Date; expiresAt: Date | null }): Date {
+  return cached.expiresAt ?? new Date(cached.fetchedAt.getTime() + BOOK_CACHE_MS);
+}
+
+/**
+ * Whether a cached book needs reading again. With `untilExpiry`, a book whose expiry is known is read
+ * again exactly once EVE has rebuilt it (reading sooner only returns the same snapshot); `maxAge`
+ * covers the rest.
+ */
+function isStale(cached: { fetchedAt: Date; expiresAt: Date | null } | undefined, maxAge: number, untilExpiry: boolean, now: number): boolean {
+  if (!cached) return true;
+  if (untilExpiry && cached.expiresAt) return cached.expiresAt.getTime() <= now;
+  return cached.fetchedAt.getTime() < now - maxAge;
+}
+
 const eveTime = (date: Date) => `${date.toISOString().slice(0, 16).replace("T", " ")} EVE`;
 
 /** Order books for these types at a hub, reading the market where the cache is stale. */
@@ -77,18 +103,24 @@ export async function hubPrices(hub: Hub, typeIds: number[], viewerId: string, p
 /** A market to price at: an NPC station, read from its region's public feed, or a player structure. */
 export type MarketLocation = { locationId: number; regionId: number; label: string; structure: boolean; ownReadersOnly?: boolean };
 
-/** Order books for these types at any station or structure, reading the market where the cache is older than `maxAgeMs`. */
+/**
+ * Order books for these types at any station or structure, reading the market where the cache is older
+ * than `maxAgeMs`. With `untilExpiry` (an on-demand sync), a book is read again as soon as EVE has
+ * rebuilt it and not before, when its expiry is known.
+ */
 export async function locationPrices(
   location: MarketLocation,
   typeIds: number[],
   viewerId: string,
-  options: { signal?: AbortSignal; maxAgeMs?: number } = {},
+  options: { signal?: AbortSignal; maxAgeMs?: number; untilExpiry?: boolean } = {},
 ): Promise<HubPrices> {
   const signal = deadlineSignal(OPERATION_TIMEOUT_MS, options.signal);
   const wanted = [...new Set(typeIds)];
-  const maxAge = options.maxAgeMs ?? PRICE_MAX_AGE_MS;
-  return location.structure ? structurePrices(location, wanted, viewerId, signal, maxAge) : regionPrices(location, wanted, signal, maxAge);
+  const freshness = { maxAge: options.maxAgeMs ?? PRICE_MAX_AGE_MS, untilExpiry: options.untilExpiry ?? false };
+  return location.structure ? structurePrices(location, wanted, viewerId, signal, freshness) : regionPrices(location, wanted, signal, freshness);
 }
+
+type Freshness = { maxAge: number; untilExpiry: boolean };
 
 async function cachedRows(locationId: number, typeIds: number[]) {
   if (typeIds.length === 0) return [];
@@ -98,19 +130,20 @@ async function cachedRows(locationId: number, typeIds: number[]) {
     .where(and(eq(marketPrices.locationId, locationId), inArray(marketPrices.typeId, typeIds)));
 }
 
-async function regionPrices(location: MarketLocation, typeIds: number[], signal: AbortSignal, maxAge: number): Promise<HubPrices> {
+async function regionPrices(location: MarketLocation, typeIds: number[], signal: AbortSignal, { maxAge, untilExpiry }: Freshness): Promise<HubPrices> {
   const { locationId, regionId, label } = location;
   const known = new Map((await cachedRows(locationId, typeIds)).map((row) => [row.typeId, row]));
-  const cutoff = Date.now() - maxAge;
-  const stale = typeIds.filter((typeId) => (known.get(typeId)?.fetchedAt.getTime() ?? 0) < cutoff);
+  const now = Date.now();
+  const stale = typeIds.filter((typeId) => isStale(known.get(typeId), maxAge, untilExpiry, now));
 
   let failures = 0;
   const fetched = await inBatches(stale, FETCH_CONCURRENCY, async (typeId) => {
     if (failures >= MAX_FAILURES || signal.aborted) return null;
     try {
-      const orders = await esiPages<EsiOrder>(`/markets/${regionId}/orders?order_type=all&type_id=${typeId}`, { signal });
+      const { data: orders, expires } = await esiPagesCached<EsiOrder>(`/markets/${regionId}/orders?order_type=all&type_id=${typeId}`, { signal });
+      const fetchedAt = new Date();
       // Only orders in the hub station itself: region-wide buy orders elsewhere rarely pay better.
-      return { locationId, typeId, ...(booksFrom(orders, locationId).get(typeId) ?? EMPTY), fetchedAt: new Date() };
+      return { locationId, typeId, ...(booksFrom(orders, locationId).get(typeId) ?? EMPTY), fetchedAt, expiresAt: expiryAfter(expires, fetchedAt) };
     } catch (error) {
       failures++;
       console.warn(`market read failed for type ${typeId} at ${label}`, error);
@@ -124,7 +157,7 @@ async function regionPrices(location: MarketLocation, typeIds: number[], signal:
       .values(fresh)
       .onConflictDoUpdate({
         target: [marketPrices.locationId, marketPrices.typeId],
-        set: { buy: sql`excluded.buy`, sell: sql`excluded.sell`, fetchedAt: sql`excluded.fetched_at` },
+        set: { buy: sql`excluded.buy`, sell: sql`excluded.sell`, fetchedAt: sql`excluded.fetched_at`, expiresAt: sql`excluded.expires_at` },
       });
     for (const row of fresh) known.set(row.typeId, row);
   }
@@ -144,17 +177,25 @@ async function regionPrices(location: MarketLocation, typeIds: number[], signal:
   return {
     books: new Map(rows.map((row) => [row.typeId, { buy: row.buy, sell: row.sell }])),
     asOf: oldest(rows.map((row) => row.fetchedAt)),
+    nextUpdate: oldest(rows.map(rebuiltBy)),
     available: rows.length > 0 || typeIds.length === 0,
     warnings,
   };
 }
 
-async function structurePrices(location: MarketLocation, typeIds: number[], viewerId: string, signal: AbortSignal, maxAge: number): Promise<HubPrices> {
+async function structurePrices(
+  location: MarketLocation,
+  typeIds: number[],
+  viewerId: string,
+  signal: AbortSignal,
+  { maxAge, untilExpiry }: Freshness,
+): Promise<HubPrices> {
   const { locationId, label } = location;
   const snapshot = async () => (await db.select().from(marketSnapshots).where(eq(marketSnapshots.locationId, locationId)))[0];
   let current = await snapshot();
   let outcome: ReadOutcome | null = null;
-  if (!current?.fetchedAt || current.fetchedAt.getTime() < Date.now() - maxAge) {
+  const cached = current?.fetchedAt ? { fetchedAt: current.fetchedAt, expiresAt: current.expiresAt } : undefined;
+  if (isStale(cached, maxAge, untilExpiry, Date.now())) {
     outcome = await readStructure(location, viewerId, signal);
     current = await snapshot();
   }
@@ -167,7 +208,7 @@ async function structurePrices(location: MarketLocation, typeIds: number[], view
         : current?.error
           ? `No ${label} prices yet: ${current.error}. The market is tried again at most every two minutes.`
           : `${label}'s market is being read right now; try again in a minute.`;
-    return { books: new Map(), asOf: null, available: false, warnings: [why] };
+    return { books: new Map(), asOf: null, nextUpdate: null, available: false, warnings: [why] };
   }
 
   const warnings: string[] = [];
@@ -175,7 +216,7 @@ async function structurePrices(location: MarketLocation, typeIds: number[], view
   const rows = new Map((await cachedRows(locationId, typeIds)).map((row) => [row.typeId, row]));
   // The structure's whole market was read, so a type with no row has no orders there.
   const books = new Map(typeIds.map((typeId) => [typeId, rows.has(typeId) ? { buy: rows.get(typeId)!.buy, sell: rows.get(typeId)!.sell } : EMPTY]));
-  return { books, asOf: current.fetchedAt, available: true, warnings };
+  return { books, asOf: current.fetchedAt, nextUpdate: rebuiltBy({ fetchedAt: current.fetchedAt, expiresAt: current.expiresAt }), available: true, warnings };
 }
 
 type Reader = { id: number; userId: string; name: string };
@@ -230,7 +271,7 @@ export async function readStructure(structure: MarketStructure, viewerId: string
     try {
       signal.throwIfAborted();
       const token = await characterAccessToken(reader.userId, reader.id, "markets", signal);
-      const orders = await esiPages<EsiOrder>(`/markets/structures/${locationId}`, { token, maxPages: STRUCTURE_MAX_PAGES, signal });
+      const { data: orders, expires } = await esiPagesCached<EsiOrder>(`/markets/structures/${locationId}`, { token, maxPages: STRUCTURE_MAX_PAGES, signal });
       const rows = [...booksFrom(orders, locationId)].map(([typeId, book]) => ({ locationId, typeId, ...book, fetchedAt: now }));
       signal.throwIfAborted();
       await db.transaction(async (tx) => {
@@ -238,7 +279,7 @@ export async function readStructure(structure: MarketStructure, viewerId: string
         for (let i = 0; i < rows.length; i += 1000) await tx.insert(marketPrices).values(rows.slice(i, i + 1000));
         await tx
           .update(marketSnapshots)
-          .set({ fetchedAt: now, readerCharacterId: reader.id, orders: orders.length, error: null })
+          .set({ fetchedAt: now, expiresAt: expiryAfter(expires, now), readerCharacterId: reader.id, orders: orders.length, error: null })
           .where(eq(marketSnapshots.locationId, locationId));
       });
       return { status: "read", orders: orders.length };

@@ -526,6 +526,9 @@ export const marketPrices = pgTable(
     buy: jsonb("buy").$type<PriceLevel[]>().notNull(),
     sell: jsonb("sell").$type<PriceLevel[]>().notNull(),
     fetchedAt: timestamp("fetched_at", { withTimezone: true }).notNull().defaultNow(),
+    // When EVE builds this book again (ESI's `Expires`); null when it did not say. A structure's rows
+    // leave it null: its snapshot row holds the one expiry of the whole read.
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
   },
   (t) => [primaryKey({ columns: [t.locationId, t.typeId] })],
 );
@@ -538,6 +541,8 @@ export const marketSnapshots = pgTable("market_snapshots", {
   locationId: eveId("location_id").primaryKey(),
   // Last successful read; null until the first one.
   fetchedAt: timestamp("fetched_at", { withTimezone: true }),
+  // When EVE builds the market read at `fetchedAt` again (ESI's `Expires`); null when it did not say.
+  expiresAt: timestamp("expires_at", { withTimezone: true }),
   // Last read started, successful or not. Doubles as a short lease so concurrent requests read the market once.
   attemptedAt: timestamp("attempted_at", { withTimezone: true }).notNull().defaultNow(),
   // Whose token made the last successful read; tried first next time.
