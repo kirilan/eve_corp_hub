@@ -26,9 +26,21 @@ vi.mock("@/lib/eve/esi", async (orig) => ({
     expires: new Date("2026-11-22T15:05:00Z"),
   })),
 }));
+// The book at 4-HWWF; a test may swap in one with the orders behind it by id.
+const market = vi.hoisted(() => ({
+  sell: [] as [number, number][],
+  ids: null as null | { buy: [number, number, number][]; sell: [number, number, number][]; builtAt: Date },
+}));
 vi.mock("@/lib/industry/market", async (orig) => ({
   ...(await orig<typeof import("@/lib/industry/market")>()),
-  locationPrices: vi.fn(async () => ({ books: new Map([[AB, { buy: [], sell: [[148900, 204], [149000, 646], [152000, 5]] }]]), asOf: new Date(), available: true, warnings: [] })),
+  locationPrices: vi.fn(async () => ({
+    books: new Map([[AB, { buy: [], sell: market.sell }]]),
+    orders: new Map(market.ids ? [[AB, market.ids]] : []),
+    asOf: new Date(),
+    nextUpdate: null,
+    available: true,
+    warnings: [],
+  })),
 }));
 vi.mock("@/lib/industry/history", () => ({ regionPace: vi.fn(async () => ({ pace: new Map(), warnings: [] })) }));
 vi.mock("@/lib/eve/names", async (orig) => ({ ...(await orig<typeof import("@/lib/eve/names")>()), entityNames: vi.fn(async () => ({})) }));
@@ -36,6 +48,8 @@ vi.mock("@/lib/eve/types", async (orig) => ({ ...(await orig<typeof import("@/li
 
 beforeEach(async () => {
   await db.execute(sql`TRUNCATE users, characters CASCADE`);
+  market.sell = [[148900, 204], [149000, 646], [152000, 5]];
+  market.ids = null;
 });
 
 async function pilots(share: [boolean, boolean], corporations: [number, number] = [98819027, 98819027]): Promise<string[]> {
@@ -77,5 +91,32 @@ describe("openOrders with corp sharing", () => {
       const [me] = await pilots([...share], corporations && [...corporations]);
       expect((await openOrders(me)).orders[0]).toMatchObject({ status: "undercut", corp: null });
     }
+  });
+});
+
+describe("openOrders with the book's order ids", () => {
+  // Pilot 1's order list (built 14:45) has order 9 at 152,000; it has since been re-priced in game.
+  const others: [number, number, number][] = [[101, 148900, 204], [102, 149000, 646]];
+
+  it("checks a re-priced order at the newer book's price, not as its own competitor", async () => {
+    const [me] = await pilots([false, false]);
+    market.sell = [[148800, 5], [148900, 204], [149000, 646]];
+    market.ids = { buy: [], sell: [[9, 148800, 5], ...others], builtAt: new Date("2026-11-22T14:55:00Z") };
+    expect((await openOrders(me)).orders[0]).toMatchObject({ price: 148800, listedPrice: 152000, status: "cheapest", bestOther: 148900, note: null });
+  });
+
+  it("keeps the order list's price when it is newer than the book, still finding the order by id", async () => {
+    const [me] = await pilots([false, false]);
+    market.sell = [[148800, 5], [148900, 204], [149000, 646]];
+    market.ids = { buy: [], sell: [[9, 148800, 5], ...others], builtAt: new Date("2026-11-22T14:40:00Z") };
+    // The book's 148,800 is order 9 as it was, so it is not a competitor; the list's 152,000 is newer.
+    expect((await openOrders(me)).orders[0]).toMatchObject({ price: 152000, listedPrice: null, status: "undercut", bestOther: 148900 });
+  });
+
+  it("says when the newer book no longer has the order", async () => {
+    const [me] = await pilots([false, false]);
+    market.sell = [[148900, 204], [149000, 646]];
+    market.ids = { buy: [], sell: others, builtAt: new Date("2026-11-22T14:55:00Z") };
+    expect((await openOrders(me)).orders[0].note).toMatch(/sold out or cancelled/);
   });
 });

@@ -9,11 +9,12 @@ import { typeNames } from "@/lib/eve/types";
 import { characterRates } from "@/lib/industry/character";
 import { regionPace } from "@/lib/industry/history";
 import { HUBS } from "@/lib/industry/hubs";
-import { type HubPrices, locationPrices, type MarketLocation } from "@/lib/industry/market";
+import { BOOK_LEVELS, type HubPrices, locationPrices, type MarketLocation } from "@/lib/industry/market";
 import { aboveMeta0, type Reprocessing, reprocessing } from "@/lib/industry/materials";
 import { type CharacterData, effectiveStanding, npcReprocessingTax, SKILL, salesTax } from "@/lib/industry/rates";
 import type { Book } from "@/lib/industry/reprocess";
 import { facilityYields, type Floor, NO_SKILLS, orderFloor, type ReprocessSkills } from "./floor";
+import { liveOrder } from "./live";
 import { corpOrders, saveSharedOrders, toShared } from "./shared";
 import { type CorpAhead, corpAhead, competitors, type OwnAhead, ownAhead, type Standing, standing, type Status } from "./standing";
 
@@ -68,6 +69,8 @@ export type OrderRow = Omit<Standing, "status"> & {
   status: Status | "unknown";
   note: string | null;
   bookAsOf: string | null;
+  // EVE's order list price, when the newer market book shows the order re-priced (then `price` is the book's).
+  listedPrice: number | null;
   // When EVE has rebuilt every book read at this order's location (ISO); null when there were none.
   bookNextUpdate: string | null;
   // Corp members' orders ahead of this one; null when none are, or this character does not share.
@@ -341,6 +344,24 @@ export async function openOrders(userId: string, options: { fresh?: boolean; sig
   }
   const { facilities: facilityAt, characters: ratesOf } = await rates;
   const nameOf = new Map(profile.map((c) => [c.id, c.name]));
+  // Each order as the newest snapshot has it (`live.ts`): found on its book by id, at the book's price
+  // and units when the book was built after the character's order list.
+  const listBuiltAt = new Map(characters.map((c) => [c.id, c.ordersAsOf ? new Date(c.ordersAsOf) : null]));
+  const live = new Map(
+    orders.map((order) => {
+      const isBuy = Boolean(order.is_buy_order);
+      const prices = books.get(order.location_id);
+      const ids = prices?.orders.get(order.type_id);
+      const levels = prices?.books.get(order.type_id)?.[isBuy ? "buy" : "sell"] ?? [];
+      const book = ids
+        ? { orders: isBuy ? ids.buy : ids.sell, builtAt: ids.builtAt, reach: levels.length >= BOOK_LEVELS ? levels[levels.length - 1][0] : null }
+        : null;
+      const listed = { orderId: order.order_id, isBuy, price: order.price, remain: order.volume_remain, listBuiltAt: listBuiltAt.get(order.characterId) ?? null };
+      return [order.order_id, liveOrder(listed, book)];
+    }),
+  );
+  const current = orders.map((order) => ({ ...order, price: live.get(order.order_id)!.price, volume_remain: live.get(order.order_id)!.remain }));
+
   const floorOf = (order: (typeof orders)[number]): OrderFloor | null => {
     const recipe = recipes.get(order.type_id);
     const materials = materialBooks.get(order.location_id);
@@ -375,7 +396,8 @@ export async function openOrders(userId: string, options: { fresh?: boolean; sig
     return { ...floor, reprocessingTax: floor.reprocess ? reprocess!.tax : null, salesTax: sales, assumed };
   };
 
-  const rows: OrderRow[] = orders.map((order) => {
+  const rows: OrderRow[] = current.map((order) => {
+    const seen = live.get(order.order_id)!;
     const isBuy = Boolean(order.is_buy_order);
     const prices = books.get(order.location_id);
     const book = prices?.available ? prices.books.get(order.type_id) : undefined;
@@ -395,12 +417,16 @@ export async function openOrders(userId: string, options: { fresh?: boolean; sig
       expires: expiry(order),
       range: order.range,
       bookAsOf: prices?.asOf?.toISOString() ?? null,
+      listedPrice: seen.listedPrice,
       bookNextUpdate: prices?.nextUpdate?.toISOString() ?? null,
     };
     // Every open order of the profile on the same side at this station is a sibling, not competition.
-    const siblings = orders
-      .filter((o) => o.location_id === order.location_id && o.type_id === order.type_id && Boolean(o.is_buy_order) === isBuy)
-      .map((o) => ({ orderId: o.order_id, characterId: o.characterId, price: o.price, remain: o.volume_remain }));
+    const same = current.filter((o) => o.location_id === order.location_id && o.type_id === order.type_id && Boolean(o.is_buy_order) === isBuy);
+    const siblings = same.map((o) => ({ orderId: o.order_id, characterId: o.characterId, price: o.price, remain: o.volume_remain }));
+    // What of the book is the profile's own: by id where the book has ids (at the book's price, whatever
+    // the order list says), else by price.
+    const mine = seen.matched ? same.map((o) => live.get(o.order_id)!.onBook).filter((o) => o !== null) : siblings;
+    const gone = seen.gone ? "Not on the market book EVE built after your order list: sold out or cancelled since" : null;
     if (!book) {
       const why = isStructure(order.location_id)
         ? "Structure market not readable: a character of yours that can dock there must allow market reading"
@@ -408,7 +434,7 @@ export async function openOrders(userId: string, options: { fresh?: boolean; sig
       const own = ownAhead({ orderId: order.order_id, isBuy, price: order.price }, siblings, null);
       return { ...base, status: "unknown", note: why, bestOther: null, unitsAhead: 0, daysAhead: null, suggest: null, corp: null, own, floor: floorOf(order) };
     }
-    const others = competitors(isBuy ? book.buy : book.sell, siblings);
+    const others = competitors(isBuy ? book.buy : book.sell, mine);
     const own = ownAhead({ orderId: order.order_id, isBuy, price: order.price }, siblings, others[0]?.[0] ?? null);
     const perDay = pace.get(order.region_id)?.get(order.type_id) ?? null;
     // Only a sharing character is told about corp members, and only about those in its own corporation.
@@ -419,7 +445,7 @@ export async function openOrders(userId: string, options: { fresh?: boolean; sig
     return {
       ...base,
       ...standing(isBuy, order.price, order.volume_remain, others, perDay),
-      note: null,
+      note: gone,
       corp: theirs.length > 0 ? corpAhead(isBuy, order.price, others, theirs) : null,
       own,
       floor: floorOf(order),

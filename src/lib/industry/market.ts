@@ -2,7 +2,7 @@ import "server-only";
 import { deadlineSignal, OPERATION_TIMEOUT_MS } from "@/lib/eve/deadline";
 import { and, arrayContains, asc, eq, inArray, lt, sql } from "drizzle-orm";
 import { db } from "@/db";
-import { characters, marketPrices, marketSnapshots, type PriceLevel } from "@/db/schema";
+import { type BookOrder, type BookOrders, characters, marketPrices, marketSnapshots, type PriceLevel } from "@/db/schema";
 import { characterAccessToken, ConsentMissingError } from "@/lib/auth/tokens";
 import { EsiError, esiPagesCached } from "@/lib/eve/esi";
 import { FEATURE_SCOPES } from "@/lib/eve/sso";
@@ -20,7 +20,9 @@ import type { Book } from "./reprocess";
 export const PRICE_MAX_AGE_MS = 15 * 60 * 1000;
 // A structure read in progress, or one that just failed, holds off other requests for this long.
 const LEASE_MS = 2 * 60 * 1000;
-const LEVELS = 50;
+// Price levels kept per side of a book.
+export const BOOK_LEVELS = 50;
+const LEVELS = BOOK_LEVELS;
 const FETCH_CONCURRENCY = 10;
 // Stop asking once this many types fail: ESI is down, and its error limit is shared by the whole site.
 const MAX_FAILURES = 5;
@@ -31,10 +33,12 @@ const READER_TRIES = 3;
 // before its expiry was kept, or one whose response did not say.
 const BOOK_CACHE_MS = 5 * 60 * 1000;
 
-export type EsiOrder = { type_id: number; location_id: number; is_buy_order: boolean; price: number; volume_remain: number };
+export type EsiOrder = { order_id: number; type_id: number; location_id: number; is_buy_order: boolean; price: number; volume_remain: number };
 
 export type HubPrices = {
   books: Map<number, Book>;
+  // The orders behind each book, by id, where the cache has them (books cached before it kept ids do not).
+  orders: Map<number, BookSnapshot>;
   // Oldest price used; null when there were none.
   asOf: Date | null;
   // When EVE has rebuilt every book used here (the latest cache expiry among them), so that a read then
@@ -50,18 +54,57 @@ const EMPTY: Book = { buy: [], sell: [] };
 
 /** Each type's order book at one location: units summed per price, the best LEVELS prices per side. */
 export function booksFrom(orders: EsiOrder[], locationId: number): Map<number, Book> {
-  const sides = new Map<number, { buy: Map<number, number>; sell: Map<number, number> }>();
+  return new Map([...marketFrom(orders, locationId)].map(([typeId, { book }]) => [typeId, book]));
+}
+
+/** Each type's book at one location, as `booksFrom`, with the orders behind its kept levels by id. */
+export function marketFrom(orders: EsiOrder[], locationId: number): Map<number, { book: Book; orders: BookOrders }> {
+  const sides = new Map<number, { buy: EsiOrder[]; sell: EsiOrder[] }>();
   for (const order of orders) {
     if (order.location_id !== locationId || order.volume_remain <= 0) continue;
     let type = sides.get(order.type_id);
-    if (!type) sides.set(order.type_id, (type = { buy: new Map(), sell: new Map() }));
-    const side = order.is_buy_order ? type.buy : type.sell;
-    side.set(order.price, (side.get(order.price) ?? 0) + order.volume_remain);
+    if (!type) sides.set(order.type_id, (type = { buy: [], sell: [] }));
+    (order.is_buy_order ? type.buy : type.sell).push(order);
   }
-  const levels = (side: Map<number, number>, direction: 1 | -1): PriceLevel[] =>
-    [...side].sort((a, b) => direction * (a[0] - b[0])).slice(0, LEVELS);
-  return new Map([...sides].map(([typeId, type]) => [typeId, { buy: levels(type.buy, -1), sell: levels(type.sell, 1) }]));
+  const side = (all: EsiOrder[], direction: 1 | -1) => {
+    const units = new Map<number, number>();
+    for (const order of all) units.set(order.price, (units.get(order.price) ?? 0) + order.volume_remain);
+    const levels: PriceLevel[] = [...units].sort((a, b) => direction * (a[0] - b[0])).slice(0, LEVELS);
+    const kept = new Set(levels.map(([price]) => price));
+    const behind: BookOrder[] = all
+      .filter((order) => kept.has(order.price))
+      .sort((a, b) => direction * (a.price - b.price) || a.order_id - b.order_id)
+      .map((order) => [order.order_id, order.price, order.volume_remain]);
+    return { levels, behind };
+  };
+  return new Map(
+    [...sides].map(([typeId, type]) => {
+      const buy = side(type.buy, -1);
+      const sell = side(type.sell, 1);
+      return [typeId, { book: { buy: buy.levels, sell: sell.levels }, orders: { buy: buy.behind, sell: sell.behind } }];
+    }),
+  );
 }
+
+/**
+ * A book's orders by id, and when EVE built the snapshot they come from: ESI's expiry less its cache
+ * time, or for a book cached without an expiry, the read time less that (it is at most that old).
+ */
+export type BookSnapshot = BookOrders & { builtAt: Date };
+
+function builtAt(cached: { fetchedAt: Date; expiresAt: Date | null }): Date {
+  return new Date((cached.expiresAt ?? cached.fetchedAt).getTime() - BOOK_CACHE_MS);
+}
+
+/** The orders by id of the cached rows that have them; `snapshot` is the structure read they all come from. */
+function ordersOf(
+  rows: { typeId: number; orders: BookOrders | null; fetchedAt: Date; expiresAt: Date | null }[],
+  snapshot?: { fetchedAt: Date; expiresAt: Date | null },
+): Map<number, BookSnapshot> {
+  return new Map(rows.filter((row) => row.orders !== null).map((row) => [row.typeId, { ...row.orders!, builtAt: builtAt(snapshot ?? row) }]));
+}
+
+const NO_ORDERS: BookOrders = { buy: [], sell: [] };
 
 async function inBatches<T, R>(values: T[], size: number, run: (value: T) => Promise<R>): Promise<R[]> {
   const out: R[] = [];
@@ -149,7 +192,8 @@ async function regionPrices(location: MarketLocation, typeIds: number[], signal:
       const { data: orders, expires } = await esiPagesCached<EsiOrder>(`/markets/${regionId}/orders?order_type=all&type_id=${typeId}`, { signal });
       const fetchedAt = new Date();
       // Only orders in the hub station itself: region-wide buy orders elsewhere rarely pay better.
-      return { locationId, typeId, ...(booksFrom(orders, locationId).get(typeId) ?? EMPTY), fetchedAt, expiresAt: expiryAfter(expires, fetchedAt) };
+      const read = marketFrom(orders, locationId).get(typeId);
+      return { locationId, typeId, ...(read?.book ?? EMPTY), orders: read?.orders ?? NO_ORDERS, fetchedAt, expiresAt: expiryAfter(expires, fetchedAt) };
     } catch (error) {
       failures++;
       console.warn(`market read failed for type ${typeId} at ${label}`, error);
@@ -163,7 +207,7 @@ async function regionPrices(location: MarketLocation, typeIds: number[], signal:
       .values(fresh)
       .onConflictDoUpdate({
         target: [marketPrices.locationId, marketPrices.typeId],
-        set: { buy: sql`excluded.buy`, sell: sql`excluded.sell`, fetchedAt: sql`excluded.fetched_at`, expiresAt: sql`excluded.expires_at` },
+        set: { buy: sql`excluded.buy`, sell: sql`excluded.sell`, orders: sql`excluded.orders`, fetchedAt: sql`excluded.fetched_at`, expiresAt: sql`excluded.expires_at` },
       });
     for (const row of fresh) known.set(row.typeId, row);
   }
@@ -182,6 +226,7 @@ async function regionPrices(location: MarketLocation, typeIds: number[], signal:
   const rows = [...known.values()];
   return {
     books: new Map(rows.map((row) => [row.typeId, { buy: row.buy, sell: row.sell }])),
+    orders: ordersOf(rows),
     asOf: oldest(rows.map((row) => row.fetchedAt)),
     nextUpdate: latest(rows.map(rebuiltBy)),
     available: rows.length > 0 || typeIds.length === 0,
@@ -214,7 +259,7 @@ async function structurePrices(
         : current?.error
           ? `No ${label} prices yet: ${current.error}. The market is tried again at most every two minutes.`
           : `${label}'s market is being read right now; try again in a minute.`;
-    return { books: new Map(), asOf: null, nextUpdate: null, available: false, warnings: [why] };
+    return { books: new Map(), orders: new Map(), asOf: null, nextUpdate: null, available: false, warnings: [why] };
   }
 
   const warnings: string[] = [];
@@ -222,7 +267,8 @@ async function structurePrices(
   const rows = new Map((await cachedRows(locationId, typeIds)).map((row) => [row.typeId, row]));
   // The structure's whole market was read, so a type with no row has no orders there.
   const books = new Map(typeIds.map((typeId) => [typeId, rows.has(typeId) ? { buy: rows.get(typeId)!.buy, sell: rows.get(typeId)!.sell } : EMPTY]));
-  return { books, asOf: current.fetchedAt, nextUpdate: rebuiltBy({ fetchedAt: current.fetchedAt, expiresAt: current.expiresAt }), available: true, warnings };
+  const snapshotTimes = { fetchedAt: current.fetchedAt, expiresAt: current.expiresAt };
+  return { books, orders: ordersOf([...rows.values()], snapshotTimes), asOf: current.fetchedAt, nextUpdate: rebuiltBy({ fetchedAt: current.fetchedAt, expiresAt: current.expiresAt }), available: true, warnings };
 }
 
 type Reader = { id: number; userId: string; name: string };
@@ -278,7 +324,7 @@ export async function readStructure(structure: MarketStructure, viewerId: string
       signal.throwIfAborted();
       const token = await characterAccessToken(reader.userId, reader.id, "markets", signal);
       const { data: orders, expires } = await esiPagesCached<EsiOrder>(`/markets/structures/${locationId}`, { token, maxPages: STRUCTURE_MAX_PAGES, signal });
-      const rows = [...booksFrom(orders, locationId)].map(([typeId, book]) => ({ locationId, typeId, ...book, fetchedAt: now }));
+      const rows = [...marketFrom(orders, locationId)].map(([typeId, read]) => ({ locationId, typeId, ...read.book, orders: read.orders, fetchedAt: now }));
       signal.throwIfAborted();
       await db.transaction(async (tx) => {
         await tx.delete(marketPrices).where(eq(marketPrices.locationId, locationId));

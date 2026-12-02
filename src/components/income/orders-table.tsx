@@ -29,6 +29,7 @@ export type OrderView = {
   daysAhead: number | null;
   suggest: number | null;
   bookAsOf: string | null;
+  listedPrice: number | null;
   bookNextUpdate: string | null;
   corp: { units: number; holdsBest: boolean } | null;
   own: { units: number; characterIds: number[]; holdsBest: boolean } | null;
@@ -318,7 +319,8 @@ export function OrdersPanel({
         they were read
         {oldestBook ? ` (oldest used: ${eveTime(new Date(oldestBook))})` : ""}; a structure&apos;s market needs a character of
         yours that can dock there to allow market reading. EVE refreshes a character&apos;s order list every 20 minutes,
-        so a new or changed order can take that long to show, however often you sync. <em>Floor / ceiling</em> is what
+        so a new order can take that long to show, however often you sync; a re-priced order (<span aria-hidden>↻</span>)
+        shows its new price as soon as a newer book has it, since the books list each order by its id. <em>Floor / ceiling</em> is what
         one unit fetches sold into Jita 4-4&apos;s buy orders (hauling left out), or for meta 0 items that reprocess, what
         its materials fetch in the station&apos;s own buy orders after the character&apos;s reprocessing yield and tax (read
         from its skills and standings when it allows that, as on{" "}
@@ -562,7 +564,25 @@ function orderRow(
         title: `${o.location}, ${o.region}`,
         className: "max-w-56 truncate text-muted",
       },
-      price: { node: formatIsk(o.price), sort: o.price, copy: formatPlain(o.price), title: formatIskExact(o.price) },
+      price: {
+        node:
+          o.listedPrice === null ? (
+            formatIsk(o.price)
+          ) : (
+            <span className="inline-flex items-center gap-1">
+              <span aria-hidden className="text-xs text-accent">
+                ↻
+              </span>
+              {formatIsk(o.price)}
+            </span>
+          ),
+        sort: o.price,
+        copy: formatPlain(o.price),
+        title:
+          o.listedPrice === null
+            ? formatIskExact(o.price)
+            : `${formatIskExact(o.price)}, re-priced: the market book, newer than your order list, has it at this price (the order list still says ${formatIskExact(o.listedPrice)})`,
+      },
       left: {
         node: (
           <div className="flex items-center justify-end gap-2">

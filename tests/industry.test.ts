@@ -95,7 +95,9 @@ async function profile(characterId: number, scopes: string[] = MARKETS): Promise
   return userId;
 }
 
+let nextOrderId = 1;
 const order = (typeId: number, price: number, volume: number, buy: boolean, location: number = JITA): EsiOrder => ({
+  order_id: nextOrderId++,
   type_id: typeId,
   location_id: location,
   is_buy_order: buy,
@@ -605,6 +607,8 @@ describe("hubPrices at Jita", () => {
     const jita = { locationId: JITA, regionId: HUBS.jita.regionId, label: "Jita", structure: false };
     const first = await locationPrices(jita, [34], userId);
     expect(first.nextUpdate).toEqual(expires);
+    // The orders behind the book are kept by id, with when EVE built the snapshot.
+    expect(first.orders.get(34)).toEqual({ buy: [[expect.any(Number), 4, 100]], sell: [], builtAt: new Date(expires.getTime() - 5 * 60 * 1000) });
 
     // Not yet rebuilt: a sync, however short its max age, reads nothing.
     await locationPrices(jita, [34], userId, { maxAgeMs: 0, untilExpiry: true });
@@ -693,6 +697,7 @@ describe("hubPrices at 4-HWWF", () => {
     expect(prices.nextUpdate).toEqual(expires);
     const [snapshot] = await db.select().from(marketSnapshots);
     expect(snapshot.expiresAt).toEqual(expires);
+    expect(prices.orders.get(34)).toEqual({ buy: [[expect.any(Number), 6, 500]], sell: [], builtAt: new Date(expires.getTime() - 5 * 60 * 1000) });
   });
 
   it("tries the next reader when one cannot dock there, and remembers who worked", async () => {

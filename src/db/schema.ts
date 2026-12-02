@@ -511,6 +511,12 @@ export const cronRuns = pgTable(
 /** One price on one side of an order book and the units on offer at it: `[price, units]`. */
 export type PriceLevel = [number, number];
 
+/** One order on a book, as EVE lists it: `[orderId, price, units remaining]`. */
+export type BookOrder = [number, number, number];
+
+/** The orders behind a book's kept levels, each side best first, so an order can be found by its id. */
+export type BookOrders = { buy: BookOrder[]; sell: BookOrder[] };
+
 /**
  * The best levels of each type's order book at a trade hub, for the reprocessing calculator: buy
  * levels from the highest price down, sell levels from the lowest up. A public hub's types are read one
@@ -525,6 +531,9 @@ export const marketPrices = pgTable(
     typeId: eveId("type_id").notNull(),
     buy: jsonb("buy").$type<PriceLevel[]>().notNull(),
     sell: jsonb("sell").$type<PriceLevel[]>().notNull(),
+    // The orders behind those levels, by id: a profile's own order is then known wherever its owner
+    // has moved its price since EVE last built their order list. Null for books cached before.
+    orders: jsonb("orders").$type<BookOrders>(),
     fetchedAt: timestamp("fetched_at", { withTimezone: true }).notNull().defaultNow(),
     // When EVE builds this book again (ESI's `Expires`); null when it did not say. A structure's rows
     // leave it null: its snapshot row holds the one expiry of the whole read.
